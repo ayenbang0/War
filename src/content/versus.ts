@@ -1,0 +1,156 @@
+/**
+ * Versus: the 2-player online game at aydenyang.com/War.
+ *
+ * Maps, modes and the match setup both peers build the identical world from.
+ * Everything here is plain data plus pure derivation: the lobby agrees on one
+ * VersusSetup (host decides, guest validates), and both peers derive the same
+ * level, armies and config from it, so the worlds match tick for tick.
+ *
+ * Fairness is structural: every map's deployment zones mirror each other
+ * across the centre line, both sides field the same point-buy army from the
+ * same budget, and the ground comes from the host's seed on both peers.
+ */
+
+import { TILE_SIZE } from "../sim/terrain.ts";
+import type { ControlPoint, VictoryConfig } from "../sim/victory.ts";
+import { levelById, type LevelDef } from "./levels/index.ts";
+import { defaultArmy, validate, type ArmyList } from "./army.ts";
+
+/** Ground a versus match may be fought on: mirrored zones, open enough for 1v1. */
+export const VERSUS_MAPS = [
+  { id: "proving-ground", name: "Proving Ground", brief: "A wide valley split by a river. Room to manoeuvre." },
+  { id: "open-field", name: "The Open Field", brief: "Wide, flat and pitiless. Room for horse to run." },
+  { id: "high-ground", name: "The High Ground", brief: "Open ground with room to swing round a flank." },
+] as const;
+
+export type VersusMapId = (typeof VERSUS_MAPS)[number]["id"];
+
+/** How a versus match is won. Every mode the sim supports that makes sense PvP. */
+export const VERSUS_MODES = [
+  { id: "rout", name: "Annihilation", brief: "Break the enemy's nerve. No flags, no points." },
+  { id: "objectives", name: "Control", brief: "Hold two of three marks for three minutes." },
+  { id: "points", name: "Score", brief: "Points for ground held and men killed. First to 900." },
+] as const;
+
+export type VersusModeId = (typeof VERSUS_MODES)[number]["id"];
+
+/** Point-buy purse each side fields from. The lobby offers these; validation holds the line. */
+export const VERSUS_BUDGETS = [100, 140, 180] as const;
+export const VERSUS_BUDGET_DEFAULT = 140;
+export const VERSUS_BUDGET_MIN = 60;
+export const VERSUS_BUDGET_MAX = 300;
+
+/**
+ * The match, as agreed in the lobby and carried in the transport `setup`
+ * message. Serialisable JSON: map and mode ids, the host's seed, the budget.
+ * Armies are derived from the budget, identically on both peers.
+ */
+export type VersusSetup = {
+  readonly mapId: string;
+  readonly modeId: string;
+  readonly seed: number;
+  readonly budget: number;
+};
+
+/** True for a value that names a versus map / mode. */
+export function isVersusMapId(id: unknown): id is VersusMapId {
+  return typeof id === "string" && VERSUS_MAPS.some((m) => m.id === id);
+}
+
+export function isVersusModeId(id: unknown): id is VersusModeId {
+  return typeof id === "string" && VERSUS_MODES.some((m) => m.id === id);
+}
+
+/**
+ * Check a lobby payload before building a world from it. Throws on anything
+ * that is not a well-formed setup -- an unknown map or mode, a non-integer
+ * seed, a budget outside the purse -- so a garbage (or hostile) setup can
+ * never fork the two peers' worlds.
+ */
+export function validateVersusSetup(raw: unknown): VersusSetup {
+  if (typeof raw !== "object" || raw === null) throw new Error("versus: setup is not an object");
+  const v = raw as Record<string, unknown>;
+  if (!isVersusMapId(v.mapId)) throw new Error("versus: unknown map " + String(v.mapId));
+  if (!isVersusModeId(v.modeId)) throw new Error("versus: unknown mode " + String(v.modeId));
+  if (!Number.isInteger(v.seed) || (v.seed as number) < 0 || (v.seed as number) > 0xffffffff) {
+    throw new Error("versus: seed must be a uint32, got " + String(v.seed));
+  }
+  if (
+    !Number.isInteger(v.budget) || (v.budget as number) < VERSUS_BUDGET_MIN ||
+    (v.budget as number) > VERSUS_BUDGET_MAX
+  ) {
+    throw new Error("versus: budget must be an integer " + VERSUS_BUDGET_MIN + ".." + VERSUS_BUDGET_MAX);
+  }
+  return { mapId: v.mapId, modeId: v.modeId, seed: v.seed as number, budget: v.budget as number };
+}
+
+/** A control point on the centre line: equally far for both sides to reach. */
+function mark(id: number, name: string, fx: number, fy: number, tilesWide: number, tilesHigh: number): ControlPoint {
+  return { id, name, x: fx * tilesWide * TILE_SIZE, y: fy * tilesHigh * TILE_SIZE, radius: 190 };
+}
+
+/** The victory rule and ground for a mode, laid over any versus map. */
+function modeGround(modeId: VersusModeId, tilesWide: number, tilesHigh: number): {
+  victory: VictoryConfig;
+  controlPoints: readonly ControlPoint[];
+} {
+  if (modeId === "objectives") {
+    return {
+      victory: { mode: "objectives", required: 2, holdToWin: 180 },
+      controlPoints: [
+        mark(0, "North Mark", 0.5, 0.25, tilesWide, tilesHigh),
+        mark(1, "Centre Mark", 0.5, 0.5, tilesWide, tilesHigh),
+        mark(2, "South Mark", 0.5, 0.75, tilesWide, tilesHigh),
+      ],
+    };
+  }
+  if (modeId === "points") {
+    return {
+      victory: { mode: "points", perKill: 1, perPointHeld: 1.4, target: 900 },
+      controlPoints: [
+        mark(0, "North Mark", 0.5, 0.3, tilesWide, tilesHigh),
+        mark(1, "South Mark", 0.5, 0.7, tilesWide, tilesHigh),
+      ],
+    };
+  }
+  return { victory: { mode: "rout" }, controlPoints: [] };
+}
+
+/**
+ * The level a setup is fought on: the map's ground, mirrored zones and clock,
+ * with the host's seed and the mode's victory laid over it. Reinforcements
+ * are dropped -- both sides field the same purse and nothing marches on for
+ * one side only -- and so is night and siege works, which belong to the story.
+ */
+export function versusLevel(setup: VersusSetup): LevelDef {
+  const base = levelById(setup.mapId);
+  if (!base) throw new Error("versus: unknown map " + setup.mapId);
+  const ground = modeGround(setup.modeId as VersusModeId, base.tilesWide, base.tilesHigh);
+  return {
+    ...base,
+    seed: setup.seed,
+    victory: ground.victory,
+    controlPoints: ground.controlPoints,
+    budget: setup.budget,
+    reinforcements: undefined,
+    night: undefined,
+    floodAtSeconds: undefined,
+    siege: undefined,
+    enemyCore: undefined,
+  };
+}
+
+/**
+ * Both sides' armies: the same point-buy list from the same budget, so the
+ * match is decided by commanding, not by list-building. Throws if the derived
+ * lists ever fail army validation (a bug, not a lobby error).
+ */
+export function versusArmies(budget: number): [ArmyList, ArmyList] {
+  const list = defaultArmy("maneuver", budget);
+  const check = validate(list, budget);
+  if (!check.ok) throw new Error("versus: derived army fails validation: " + check.problems.join("; "));
+  return [
+    { doctrine: list.doctrine, squads: list.squads.slice() },
+    { doctrine: list.doctrine, squads: list.squads.slice() },
+  ];
+}

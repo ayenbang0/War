@@ -1,11 +1,9 @@
 /**
- * Browser entry point.
- *
- * Everything lives in the layer controller (app/app.ts): the screen stack, the
- * one key router and the live layer. This file only boots it on the page, so
- * the e2e harness (e2e.html) can boot exactly the same app on its own page.
+ * Browser entry point: the versus product boots straight into the room-code
+ * lobby (see src/app/versus-app.ts). The story/kingdom app is unreachable
+ * from here but intact for its tests.
  */
 
-import { startApp } from "./app/app.ts";
+import { startVersusApp } from "./app/versus-app.ts";
 
-startApp({ win: window, doc: document });
+startVersusApp({ win: window, doc: document });

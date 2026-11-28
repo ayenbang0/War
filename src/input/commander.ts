@@ -8,7 +8,7 @@
  */
 
 import type { World } from "../sim/world.ts";
-import { GROUP_TOKEN_BASE, isGroupToken } from "../sim/orders.ts";
+import { GROUP_TOKEN_BASE, isGroupToken, type OrderBody } from "../sim/orders.ts";
 import { anchorSquad, pathLength, pointInPolygon, recognize, gestureLabel, TAP_LENGTH, type GestureContext, type PendingLine, type Point, type Recognized, type SquadView } from "./gestures.ts";
 import { ABILITIES, type AbilityId } from "../content/abilities.ts";
 import { signal, type TutorialSignal } from "../ui/story/signals.ts";
@@ -83,6 +83,21 @@ function looseSoldier(handle: number): number {
   return -handle - 1;
 }
 
+/** Centroid of the living men in `men`, or null when none live. */
+function centreOfMembers(world: World, men: readonly number[]): Point | null {
+  const s = world.soldiers;
+  let x = 0;
+  let y = 0;
+  let n = 0;
+  for (const m of men) {
+    if (s.alive[m] !== 1) continue;
+    x += s.x[m];
+    y += s.y[m];
+    n++;
+  }
+  return n > 0 ? { x: x / n, y: y / n } : null;
+}
+
 export class Commander {
   /**
    * Handles the pen is holding. May contain group tokens: companies whose
@@ -133,6 +148,22 @@ export class Commander {
    */
   heard: TutorialSignal | null = null;
   /**
+   * Where setup and battle orders go. The story battle applies them straight
+   * to the world's queue; a versus battle reroutes them into the lockstep
+   * session (staged while deploying, broadcast with a delay once live), so
+   * nothing is ever applied locally outside the session. Same envelope as
+   * the order queue; the session ignores the tick and stamps its own.
+   */
+  emitOrder: (body: OrderBody, player: number, tick: number) => void = (body, player, tick) => {
+    this.world.orders.issue(body, player, tick);
+  };
+  /**
+   * True while orders are staged elsewhere (versus deployment): setup orders
+   * must not be drained into the world early, or one peer would play on
+   * ground the other never sees.
+   */
+  stageSetup = false;
+  /**
    * Where the player may set men down while deploying. Supplied by the battle,
    * which knows the level's zones; null means anywhere on the map.
    */
@@ -161,8 +192,6 @@ export class Commander {
     this.world = world;
     this.player = player;
   }
-
-  /** The held rail, so the renderer can show what a second line would pair with. */
   get pendingRail(): PendingLine {
     return this.pendingLine;
   }
@@ -312,7 +341,7 @@ export class Commander {
         : (this.selected.find((h) => h >= 0 || isGroupToken(h)) ?? -1);
       if (!isGroupToken(squad) && squad < 0) return this.refuse("charge: give it to a company");
     }
-    this.world.orders.issue(
+    this.emitOrder(
       { kind: "ability", squad, ability: id, x: at.x, y: at.y },
       this.player,
       this.world.tick + ORDER_DELAY,
@@ -447,7 +476,7 @@ export class Commander {
     if (loose.length > 0) {
       const token = this.takeToken();
       this.pendingMen.set(token, loose.slice());
-      this.world.orders.issue({ kind: "group", men: loose, token }, this.player, tick);
+      this.emitOrder({ kind: "group", men: loose, token }, this.player, tick);
       out.push(token);
     }
     return out;
@@ -513,9 +542,12 @@ export class Commander {
     this.rejected = false;
     if (!this.world.deploying || this.armed !== null) return;
     // While setting out, touching one of your own groups picks it up, so
-    // placing men is a single motion rather than tap-then-drag.
+    // placing men is a single motion rather than tap-then-drag. A company
+    // whose group order is still staged (versus deployment) has a token, not
+    // an id yet; it can be carried all the same, and the place order names
+    // the token so it lands once the group exists.
     const grabbed = anchorSquad(this.context(), at);
-    if (grabbed !== null && grabbed >= 0) {
+    if (grabbed !== null && (grabbed >= 0 || isGroupToken(grabbed))) {
       this.selected = [grabbed];
       this.grabbed = grabbed;
       // Carried by the point you took hold of, not snapped centre-to-pen: a
@@ -528,18 +560,13 @@ export class Commander {
 
   private centreOf(squad: number): Point | null {
     const g = this.world.groupById(squad);
-    if (!g) return null;
-    const s = this.world.soldiers;
-    let x = 0;
-    let y = 0;
-    let n = 0;
-    for (const m of g.members) {
-      if (s.alive[m] !== 1) continue;
-      x += s.x[m];
-      y += s.y[m];
-      n++;
+    if (g) return centreOfMembers(this.world, g.members);
+    // A staged company has a token, not a group: centre on the men behind it.
+    if (isGroupToken(squad)) {
+      const men = this.pendingMen.get(squad);
+      if (men) return centreOfMembers(this.world, men);
     }
-    return n > 0 ? { x: x / n, y: y / n } : null;
+    return null;
   }
 
   private mayPlace(at: Point): boolean {
@@ -556,7 +583,7 @@ export class Commander {
     this.lastPlaced = { x, y };
     // Stamped for the current tick: while deploying the clock does not run,
     // and the world drains setup orders due now at every step it is given.
-    this.world.orders.issue({ kind: "place", squad: this.grabbed, x, y }, this.player, this.world.tick);
+    this.emitOrder({ kind: "place", squad: this.grabbed, x, y }, this.player, this.world.tick);
   }
 
   /**
@@ -698,12 +725,12 @@ export class Commander {
       }
       const token = this.takeToken();
       this.pendingMen.set(token, gathered.slice());
-      this.world.orders.issue(
+      this.emitOrder(
         { kind: "group", men: gathered.slice(), token },
         this.player,
         this.world.deploying ? this.world.tick : this.world.tick + ORDER_DELAY,
       );
-      if (this.world.deploying) this.world.flushSetup();
+      if (this.world.deploying && !this.stageSetup) this.world.flushSetup();
       this.selected = [token];
       this.heard = carving ? { kind: "gesture", class: "lasso", detail: "carve" } : { kind: "gesture", class: "lasso" };
       return (carving ? "split off " : "grouped ") + gathered.length;
@@ -731,7 +758,7 @@ export class Commander {
       let issued = 0;
       for (const id of this.materialise(r.squads, tick)) {
         if (this.locked(id)) continue;
-        this.world.orders.issue({ kind: "ambush", squad: id }, this.player, tick);
+        this.emitOrder({ kind: "ambush", squad: id }, this.player, tick);
         issued++;
       }
       if (issued > 0) this.heard = { kind: "gesture", class: "ambush" };
@@ -744,7 +771,7 @@ export class Commander {
       let issued = 0;
       for (const id of this.materialise(r.squads, tick)) {
         if (this.locked(id)) continue;
-        this.world.orders.issue(
+        this.emitOrder(
           { kind: "feint", squad: id, path: r.path.slice() }, this.player, tick,
         );
         issued++;
@@ -759,7 +786,7 @@ export class Commander {
       let issued = 0;
       r.squads.forEach((id, i) => {
         if (this.locked(id)) return;
-        this.world.orders.issue(
+        this.emitOrder(
           { kind: "move", squad: id, path: [r.places[i * 2], r.places[i * 2 + 1]] },
           this.player,
           tick,
@@ -786,7 +813,7 @@ export class Commander {
           const a = phase + (k / 6) * Math.PI * 2;
           path.push(r.x + Math.cos(a) * ring, r.y + Math.sin(a) * ring);
         }
-        this.world.orders.issue({ kind: "patrol", squad: id, path }, this.player, tick);
+        this.emitOrder({ kind: "patrol", squad: id, path }, this.player, tick);
         issued++;
       });
       if (issued > 0) this.heard = { kind: "gesture", class: "patrolArea" };
@@ -799,7 +826,7 @@ export class Commander {
       let issued = 0;
       for (const id of r.squads) {
         if (this.locked(id)) continue;
-        this.world.orders.issue({ kind: "recover", squad: id }, this.player, tick);
+        this.emitOrder({ kind: "recover", squad: id }, this.player, tick);
         issued++;
       }
       if (issued > 0) this.heard = { kind: "gesture", class: "recover" };
@@ -842,28 +869,28 @@ export class Commander {
           // made the feint unreachable from the commonest march there is.
           this.pendingRoute = points.length > 0 ? [points[0].x, points[0].y, ...r.path] : r.path.slice();
           this.pendingRouteDeadline = nowMs() + PAIR_WINDOW_MS;
-          this.world.orders.issue(
+          this.emitOrder(
             { kind: "move", squad: id, path: fanOut(r.path, lateral) },
             this.player,
             tick,
           );
           return;
         case "attack":
-          this.world.orders.issue(
+          this.emitOrder(
             { kind: "attack", squad: id, target: r.target, path: fanOut(r.path, lateral) },
             this.player,
             tick,
           );
           return;
         case "retreat":
-          this.world.orders.issue(
+          this.emitOrder(
             { kind: "retreat", squad: id, path: fanOut(r.path, lateral) },
             this.player,
             tick,
           );
           return;
         case "patrol":
-          this.world.orders.issue(
+          this.emitOrder(
             { kind: "patrol", squad: id, path: fanOut(r.path, lateral) },
             this.player,
             tick,
@@ -873,7 +900,7 @@ export class Commander {
           // Spread hold positions around the drawn centre rather than stacking.
           const angle = n > 1 ? (i / n) * Math.PI * 2 : 0;
           const ring = n > 1 ? Math.min(r.radius * 0.6, spread) : 0;
-          this.world.orders.issue(
+          this.emitOrder(
             {
               kind: "hold",
               squad: id,
@@ -890,7 +917,7 @@ export class Commander {
           // While deploying the clock stands still, so the order is stamped
           // for now: the world drains setup orders due at the current tick on
           // every step it is given, which is the tick boundary (PC-05).
-          this.world.orders.issue(
+          this.emitOrder(
             { kind: "formation", squad: id, shape: r.shape }, this.player,
             this.world.deploying ? this.world.tick : tick,
           );
