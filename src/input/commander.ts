@@ -8,6 +8,7 @@
  */
 
 import type { World } from "../sim/world.ts";
+import { GROUP_TOKEN_BASE, isGroupToken } from "../sim/orders.ts";
 import { anchorSquad, pathLength, pointInPolygon, recognize, gestureLabel, TAP_LENGTH, type GestureContext, type PendingLine, type Point, type Recognized, type SquadView } from "./gestures.ts";
 import { ABILITIES, type AbilityId } from "../content/abilities.ts";
 import { signal, type TutorialSignal } from "../ui/story/signals.ts";
@@ -69,8 +70,13 @@ function looseHandle(soldier: number): number {
   return -(soldier + 1);
 }
 
+/**
+ * True for a loose-soldier handle. Tokens are negative too, but they live at
+ * or below GROUP_TOKEN_BASE -- far beneath any soldier index -- so the two
+ * never collide and this must exclude them.
+ */
 function isLoose(handle: number): boolean {
-  return handle < 0;
+  return handle < 0 && !isGroupToken(handle);
 }
 
 function looseSoldier(handle: number): number {
@@ -78,7 +84,30 @@ function looseSoldier(handle: number): number {
 }
 
 export class Commander {
-  selected: number[] = [];
+  /**
+   * Handles the pen is holding. May contain group tokens: companies whose
+   * "group" order has been issued but not yet applied. Reads resolve a token
+   * to its real group id the moment the sim has assigned one, and prune a
+   * token whose men are all gone -- so the company is selected from the
+   * stroke that raised it, and the id settles without the pen doing more.
+   * Plain ids pass through untouched and are never pruned here.
+   */
+  get selected(): number[] {
+    return this.resolveSelection();
+  }
+  set selected(handles: number[]) {
+    this._selected = handles.slice();
+  }
+  private _selected: number[] = [];
+  /**
+   * The next group token for this player. Decreases from GROUP_TOKEN_BASE,
+   * so every token is fresh and tokens never collide with loose handles.
+   * One counter per commander -- and one commander per player -- is what
+   * makes them per-player monotonic.
+   */
+  private nextToken = GROUP_TOKEN_BASE;
+  /** Soldiers each pending token was raised from, for the ghost and the pen. */
+  private readonly pendingMen = new Map<number, number[]>();
   /**
    * The ability waiting for somewhere to be put, or null.
    *
@@ -158,9 +187,10 @@ export class Commander {
    * Snapshot of what the player can see, as the recognizer needs it.
    *
    * Groups and lone soldiers are presented identically -- the pen does not care
-   * which it is acting on. Handles are group ids as they stand, and negative
-   * ids for loose soldiers, so the two never collide and this class can map
-   * back without a second lookup table.
+   * which it is acting on. Handles are group ids as they stand, negative ids
+   * for loose soldiers, and still more negative tokens for companies whose
+   * "group" order has not applied yet, so the three never collide and this
+   * class can map back without a second lookup table.
    */
   context(): GestureContext {
     const w = this.world;
@@ -190,6 +220,36 @@ export class Commander {
         size: 1,
         facing: s.facing[i],
         visible: s.player[i] === this.player || w.canSee(this.player, i),
+      });
+    }
+
+    // Companies ordered into existence but not yet applied have no group in
+    // the sim, so without this the pen could neither anchor on them nor tap
+    // them while they are pending. Their view is computed live from the men
+    // behind the token -- the same men, standing where they stand -- and
+    // vanishes the moment the order lands and the real group appears.
+    this.sweepPending();
+    for (const [token, men] of this.pendingMen) {
+      let x = 0;
+      let y = 0;
+      let n = 0;
+      for (const m of men) {
+        if (s.alive[m] !== 1 || s.player[m] !== this.player) continue;
+        x += s.x[m];
+        y += s.y[m];
+        n++;
+      }
+      if (n === 0) continue;
+      x /= n;
+      y /= n;
+      let r = 20;
+      for (const m of men) {
+        if (s.alive[m] !== 1 || s.player[m] !== this.player) continue;
+        const d = Math.hypot(s.x[m] - x, s.y[m] - y);
+        if (d > r) r = d;
+      }
+      squads.push({
+        id: token, player: this.player, x, y, radius: r, size: n, facing: 0, visible: true,
       });
     }
     // Home is the map edge the player deployed on: it is what separates a
@@ -245,8 +305,12 @@ export class Commander {
     let squad = -1;
     if (ABILITIES[id].target === "own" && ABILITIES[id].id === "charge") {
       const on = anchorSquad(this.context(), at);
-      squad = on !== null && on >= 0 ? on : (this.selected.find((h) => h >= 0) ?? -1);
-      if (squad < 0) return this.refuse("charge: give it to a company");
+      // A pending company is a company: its token resolves when the order
+      // applies, like every other order naming it.
+      squad = on !== null && (on >= 0 || isGroupToken(on))
+        ? on
+        : (this.selected.find((h) => h >= 0 || isGroupToken(h)) ?? -1);
+      if (!isGroupToken(squad) && squad < 0) return this.refuse("charge: give it to a company");
     }
     this.world.orders.issue(
       { kind: "ability", squad, ability: id, x: at.x, y: at.y },
@@ -285,6 +349,11 @@ export class Commander {
   private soldiersBehind(handles: readonly number[]): number[] {
     const out: number[] = [];
     for (const h of handles) {
+      if (isGroupToken(h)) {
+        const men = this.pendingMen.get(h);
+        if (men) for (const m of men) out.push(m);
+        continue;
+      }
       if (isLoose(h)) {
         out.push(looseSoldier(h));
         continue;
@@ -296,22 +365,90 @@ export class Commander {
   }
 
   /**
+   * A fresh group token for this player. Strictly decreasing, so no two
+   * tokens from one commander ever collide.
+   *
+   * Throws when the token space is exhausted rather than reusing a token:
+   * reusing one would silently attach new men to an old company's orders.
+   */
+  private takeToken(): number {
+    const token = this.nextToken;
+    if (token < GROUP_TOKEN_BASE - 1000000) throw new Error("group tokens exhausted");
+    this.nextToken = token - 1;
+    return token;
+  }
+
+  /** True when at least one soldier behind a pending token still lives. */
+  private tokenMenLive(token: number): boolean {
+    const men = this.pendingMen.get(token);
+    if (!men) return false;
+    const s = this.world.soldiers;
+    return men.some((m) => m >= 0 && m < s.count && s.alive[m] === 1);
+  }
+
+  /** Forget tokens the sim has resolved: their company now speaks for them. */
+  private sweepPending(): void {
+    for (const token of this.pendingMen.keys()) {
+      if (this.world.groupIdForToken(this.player, token) !== undefined) {
+        this.pendingMen.delete(token);
+      }
+    }
+  }
+
+  /**
+   * The selection with tokens settled: resolved where the sim has assigned
+   * the company, pruned where its men are all gone. Writes the settled ids
+   * back, so a resolved company is selected as itself from then on -- exactly
+   * as if the pen had picked it -- and a later disbanding treats it like any
+   * other dead selection.
+   */
+  private resolveSelection(): number[] {
+    let changed = false;
+    const out: number[] = [];
+    for (const h of this._selected) {
+      if (!isGroupToken(h)) {
+        out.push(h);
+        continue;
+      }
+      const id = this.world.groupIdForToken(this.player, h);
+      if (id !== undefined) {
+        out.push(id);
+        changed = true;
+        continue;
+      }
+      if (this.tokenMenLive(h)) out.push(h);
+      else changed = true;
+    }
+    if (changed) this._selected = out.slice();
+    return out;
+  }
+
+  /**
    * Turn handles into commandable groups.
    *
    * Loose soldiers cannot be ordered directly -- an order is given to a group --
    * so acting on them forms one. That is the whole model: the squad exists
-   * because the player just commanded these men together.
+   * because the player just commanded these men together. Forming one is a
+   * "group" order like any other, issued for the same tick as the orders that
+   * follow it: the queue applies orders in (tick, player, seq) order, so the
+   * group exists by the time those orders name its token.
    */
-  private materialise(handles: readonly number[]): number[] {
+  private materialise(handles: readonly number[], tick: number): number[] {
     const out: number[] = [];
     const loose: number[] = [];
     for (const h of handles) {
+      if (isGroupToken(h)) {
+        out.push(h);
+        continue;
+      }
       if (isLoose(h)) loose.push(looseSoldier(h));
       else if (this.world.groupById(h)) out.push(h);
     }
     if (loose.length > 0) {
-      const g = this.world.createGroup(this.player, loose);
-      if (g) out.push(g.id);
+      const token = this.takeToken();
+      this.pendingMen.set(token, loose.slice());
+      this.world.orders.issue({ kind: "group", men: loose, token }, this.player, tick);
+      out.push(token);
     }
     return out;
   }
@@ -517,10 +654,17 @@ export class Commander {
 
     // A lasso is the ONLY way a company is ever born, and it works on MEN, not
     // on companies. Drawing a loop around part of an existing company therefore
-    // cuts exactly those men out of it into a new one -- createGroup already
+    // cuts exactly those men out of it into a new one -- the "group" order
     // takes each man out of whatever he was in and re-dresses what is left
     // behind. That is why there is no separate "divide" gesture: cutting a
     // company in two is just drawing a loop around the half you want.
+    //
+    // Raising the company is an order like any other, never a direct write:
+    // the token is selected at once, and the sim binds it to the real company
+    // when the order applies -- in the same tick as the orders that name it,
+    // which the queue always applies afterwards. While setting out the clock
+    // is held, so the order is flushed straight away and the company the pen
+    // just raised exists before the stroke's ink dries.
     if (r.kind === "lasso") {
       this.clearPending();
       const men = this.menInside(r.poly);
@@ -552,11 +696,17 @@ export class Commander {
         this.heard = { kind: "gesture", class: "lasso", detail: "group" };
         return "took " + whole.length + " companies";
       }
-      const g = this.world.createGroup(this.player, gathered);
-      this.selected = g ? [g.id] : [];
-      if (!g) return this.refuse("no men inside that loop");
+      const token = this.takeToken();
+      this.pendingMen.set(token, gathered.slice());
+      this.world.orders.issue(
+        { kind: "group", men: gathered.slice(), token },
+        this.player,
+        this.world.deploying ? this.world.tick : this.world.tick + ORDER_DELAY,
+      );
+      if (this.world.deploying) this.world.flushSetup();
+      this.selected = [token];
       this.heard = carving ? { kind: "gesture", class: "lasso", detail: "carve" } : { kind: "gesture", class: "lasso" };
-      return (carving ? "split off " : "grouped ") + g.members.length;
+      return (carving ? "split off " : "grouped ") + gathered.length;
     }
 
     // -- group verbs ---------------------------------------------------------
@@ -579,7 +729,7 @@ export class Commander {
       this.clearPending();
       const tick = this.world.tick + ORDER_DELAY;
       let issued = 0;
-      for (const id of this.materialise(r.squads)) {
+      for (const id of this.materialise(r.squads, tick)) {
         if (this.locked(id)) continue;
         this.world.orders.issue({ kind: "ambush", squad: id }, this.player, tick);
         issued++;
@@ -592,7 +742,7 @@ export class Commander {
       this.clearPending();
       const tick = this.world.tick + ORDER_DELAY;
       let issued = 0;
-      for (const id of this.materialise(r.squads)) {
+      for (const id of this.materialise(r.squads, tick)) {
         if (this.locked(id)) continue;
         this.world.orders.issue(
           { kind: "feint", squad: id, path: r.path.slice() }, this.player, tick,
@@ -660,9 +810,9 @@ export class Commander {
 
     // Acting on loose men gathers them first: an order needs something to be
     // given to, and that something is a group the player just implicitly drew.
-    const handles = this.materialise(r.squads);
-    this.selected = handles;
     const tick = this.world.tick + ORDER_DELAY;
+    const handles = this.materialise(r.squads, tick);
+    this.selected = handles;
     const n = handles.length;
 
     // A group that has stood down takes no orders, and the player has to be

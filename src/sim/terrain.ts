@@ -318,6 +318,12 @@ export class TerrainGrid {
     if (!keep) {
       this.wear[i] = 0;
       this.burn[i] = 0;
+      // A reset tile is worn no longer: a bridge battered and then flooded,
+      // or any work whose type changes out from under its wear, leaves the
+      // worn list with it, or the list claims a tile is worn that stands at
+      // full strength (or is water now).
+      const at = this.worn.indexOf(i);
+      if (at >= 0) this.worn.splice(at, 1);
     }
     if (!isWork(t)) this.owner[i] = -1;
     this.revision++;

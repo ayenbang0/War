@@ -1,0 +1,32 @@
+{
+  "$schema": "https://developers.cloudflare.com/workers/wrangler/configuration.json",
+  // Serves the game at https://aydenyang.com/War/ (zone route, so the rest
+  // of the domain is unaffected). The static bundle is ./dist (the same Vite
+  // output GitHub Pages publishes); worker.ts strips the /War prefix for
+  // asset lookup and sets cache headers there, so no base_path rewrite or
+  // second build flavor is needed. See docs/DEPLOY.md.
+  "name": "war",
+  "compatibility_date": "2026-11-28",
+  "main": "./worker.ts",
+  "assets": {
+    "directory": "./dist",
+    "binding": "ASSETS",
+    // "none": exact-path asset matches only. The default
+    // "auto-trailing-slash" 307-redirects /e2e.html to /e2e, and that
+    // prefix-less Location would escape the /War route; worker.ts maps
+    // trailing "/" to index.html itself instead.
+    "html_handling": "none",
+    "not_found_handling": "none",
+    // Every request under the route hits worker.ts first: prefix stripping
+    // and Cache-Control apply uniformly instead of only on asset misses.
+    "run_worker_first": true
+  },
+  "routes": [{ "pattern": "aydenyang.com/War*", "zone_name": "aydenyang.com" }],
+  // No workers.dev surface: the game lives only on the custom-domain route.
+  "workers_dev": false,
+  "observability": {
+    "enabled": true,
+    "logs": { "enabled": true, "head_sampling_rate": 1 },
+    "traces": { "enabled": true, "head_sampling_rate": 1 }
+  }
+}

@@ -125,14 +125,29 @@ function rot(p: Point, about: Point, a: number): Point {
   return { x: about.x + dx * c - dy * s, y: about.y + dx * s + dy * c };
 }
 
-function circle(cx: number, cy: number, r: number, from: number, turns: number, steps: number): Point[] {
-  const out: Point[] = [];
-  for (let i = 0; i <= steps; i++) {
-    const a = from + (i / steps) * Math.PI * 2 * turns;
-    out.push({ x: cx + Math.cos(a) * r, y: cy + Math.sin(a) * r });
-  }
-  return out;
-}
+ function circle(cx: number, cy: number, r: number, from: number, turns: number, steps: number): Point[] {
+   const out: Point[] = [];
+   for (let i = 0; i <= steps; i++) {
+     const a = from + (i / steps) * Math.PI * 2 * turns;
+     out.push({ x: cx + Math.cos(a) * r, y: cy + Math.sin(a) * r });
+   }
+   return out;
+ }
+
+ /** A march bending round obstacles: legs of `leg` from (x0, y0) at heading h0, turning by each of `turns` in order. */
+ function weavePts(x0: number, y0: number, h0: number, leg: number, turns: readonly number[]): Point[] {
+   const out: Point[] = [{ x: x0, y: y0 }];
+   let x = x0;
+   let y = y0;
+   let h = h0;
+   for (let i = 0; i <= turns.length; i++) {
+     x += Math.cos(h) * leg;
+     y += Math.sin(h) * leg;
+     out.push({ x, y });
+     if (i < turns.length) h += turns[i];
+   }
+   return out;
+ }
 
 export function buildCorpus(): Case[] {
   const rnd = makeRng(0x9e3779b9);
@@ -186,6 +201,33 @@ export function buildCorpus(): Case[] {
       ),
     });
   }
+
+  // -- a weaving march: three alternating bends of 55-90 degrees on LONG legs.
+  //    Reverses twice like a four-leg zigzag, so the open ambush gate could
+  //    steal it -- but the bends are detour bends (gentle) on route legs
+  //    (long), not teeth. Ambush is live here (single squad selected), the
+  //    enemy is live too, and every leg heads east-of-south: away from home
+  //    in the west (so retreat cannot claim it) and clear of the enemy to the
+  //    north-east (so attack cannot either). Only the ambush gate can misread
+  //    these.
+  const weaves: { readonly note: string; readonly pts: Point[] }[] = [
+    { note: "weave +-1.1 rad on 420 legs", pts: weavePts(550, 1450, 0.5, 420, [1.1, -1.1, 1.1]) },
+    { note: "weave +-1.3 rad on 380 legs", pts: weavePts(500, 1350, 0.45, 380, [1.3, -1.3, 1.3]) },
+    { note: "weave +-1.5 rad on 400 legs", pts: weavePts(600, 1500, 0.4, 400, [1.5, -1.5, 1.5]) },
+  ];
+  for (const w of weaves) {
+    cases.push({ expected: "move", note: w.note, ctx: context(0), points: stroke(w.pts, 60, J, rnd) });
+  }
+  // The same weave begun ON the squad: that squad's own march order, however
+  // zigzaggy the path. Pins the subject rule alongside the teeth gate. Kept
+  // south of the enemy's latitude the whole way: ending on the enemy is an
+  // attack whatever the shape.
+  cases.push({
+    expected: "move",
+    note: "anchored weave from the squad",
+    ctx: context(0),
+    points: stroke(weavePts(FRIEND_X, FRIEND_Y, 0.45, 400, [1.2, -1.2, 1.2]), 60, J, rnd),
+  });
 
   // -- attack: ends on the enemy -------------------------------------------
   for (let i = 0; i < 8; i++) {
@@ -418,6 +460,19 @@ export function groupCases(): Case[] {
     });
   }
 
+  // -- hold still wins for a SLOPPY small loop: heavy jitter dents the loop
+  //    all over and used to slide it under the heart fill bar, so a hold zone
+  //    read as "stand down". A heart has ONE deep notch; lumps do not.
+  for (let i = 0; i < 3; i++) {
+    const r = 100 + i * 30;
+    cases.push({
+      expected: "hold",
+      note: "sloppy small loop radius " + r + " with a group selected",
+      ctx: groupContext(),
+      points: stroke(circle(FRIEND_X + 620, FRIEND_Y + 60, r, i * 0.7, 1, 30), 44, 7, rnd),
+    });
+  }
+
   // -- split: one straight cut across the group ----------------------------
   const cuts = [
     [FRIEND_X, FRIEND_Y - 420, FRIEND_X, FRIEND_Y + 420],
@@ -450,6 +505,43 @@ export function groupCases(): Case[] {
       note: "second rail parallel to the held one",
       ctx: groupContext({ a: { x: r[0], y: r[1] }, b: { x: r[2], y: r[3] } }),
       points: stroke([{ x: r[4], y: r[5] }, { x: r[6], y: r[7] }], 34, J, rnd),
+    });
+  }
+
+  // -- grid rails drawn at the destination, clear of the group: the natural
+  //    way to place ranks. Neither rail starts on a squad, so the subject rule
+  //    stays quiet and the pair must still read as a grid. Kept well clear of
+  //    the enemy at (1900, 1000): a rail ending on one is an attack.
+  const placed = [
+    [FRIEND_X + 420, FRIEND_Y - 260, FRIEND_X + 700, FRIEND_Y - 260, FRIEND_X + 420, FRIEND_Y - 20, FRIEND_X + 700, FRIEND_Y - 20],
+    [FRIEND_X + 460, FRIEND_Y + 180, FRIEND_X + 460, FRIEND_Y + 740, FRIEND_X + 700, FRIEND_Y + 180, FRIEND_X + 700, FRIEND_Y + 740],
+  ];
+  for (const r of placed) {
+    cases.push({
+      expected: "grid",
+      note: "destination rails, clear of the group",
+      ctx: groupContext({ a: { x: r[0], y: r[1] }, b: { x: r[2], y: r[3] } }),
+      points: stroke([{ x: r[4], y: r[5] }, { x: r[6], y: r[7] }], 34, J, rnd),
+    });
+  }
+
+  // -- a shaky second rail turns off parallel by ~0.38 rad and must still pair
+  //    up. This pins the parallel tolerance above the old 0.35: under it this
+  //    read as a split, and an awful hand turns rails this far routinely.
+  {
+    const a0 = { x: FRIEND_X + 420, y: FRIEND_Y - 200 };
+    const a1 = { x: FRIEND_X + 980, y: FRIEND_Y - 200 };
+    const mx = (a0.x + a1.x) / 2;
+    const my = (a0.y + a1.y) / 2 + 240;
+    const half = 280;
+    const skew = 0.38;
+    const b0 = { x: mx - Math.cos(skew) * half, y: my - Math.sin(skew) * half };
+    const b1 = { x: mx + Math.cos(skew) * half, y: my + Math.sin(skew) * half };
+    cases.push({
+      expected: "grid",
+      note: "second rail skewed 0.38 rad by a shaky hand",
+      ctx: groupContext({ a: a0, b: a1 }),
+      points: stroke([b0, b1], 34, J, rnd),
     });
   }
 
@@ -752,10 +844,10 @@ export function splitAndRecoverCases(): Case[] {
   //    march, a glyph and a withdrawal are all still legal readings.
   for (let i = 0; i < 6; i++) {
     const legs: Point[] = [];
-    // SEVEN points, not five: reversals are sign changes between consecutive
-    // turns, so five points give three turns and at most two changes -- below
-    // the three the recogniser asks for. Kept compact and well clear of the
-    // enemy, since a stroke ending on one is an attack whatever its shape.
+    // SEVEN points, so five interior turns and up to four sign changes -- well
+    // above either bar the recogniser asks for (two open, three closed). Kept
+    // compact and well clear of the enemy, since a stroke ending on one is an
+    // attack whatever its shape.
     const amp = 120 + i * 22;
     let x = FRIEND_X - 120;
     const y = FRIEND_Y;
@@ -763,15 +855,37 @@ export function splitAndRecoverCases(): Case[] {
       legs.push({ x, y: y + (k % 2 === 0 ? -amp : amp) });
       x += 95;
     }
-    cases.push({
-      expected: "ambush",
-      note: "zigzag of 7 points, amplitude " + amp,
-      ctx: context(0),
-      points: stroke(legs, 64, J, rnd),
-    });
+  cases.push({
+    expected: "ambush",
+    note: "zigzag of 7 points, amplitude " + amp,
+    ctx: context(0),
+    points: stroke(legs, 64, J, rnd),
+  });
   }
 
-  // A dog-legged march has ONE bend and must stay a march -- this is the pair
+  // -- AMBUSH with short teeth: four- and five-leg zigzags. Reversals count
+  //    sign CHANGES between consecutive turns, so four legs (three turns) top
+  //    out at two -- the open-stroke bar. Drawn where a march, a glyph and a
+  //    withdrawal are all still legal readings: from the squad itself (the
+  //    anchor must not eat the zigzag) and from open ground, with the enemy
+  //    live (a stroke ending on one is an attack whatever its shape).
+  for (let i = 0; i < 4; i++) {
+    const short: Point[] = [];
+    const amp = 90 + i * 20;
+    const n = 5 + (i % 2); // 5 points (4 legs) or 6 points (5 legs)
+    const y = FRIEND_Y + 140;
+    let x = i % 2 === 0 ? FRIEND_X : FRIEND_X - 320;
+    for (let k = 0; k < n; k++) {
+      short.push({ x, y: y + (k % 2 === 0 ? -amp : amp) });
+      x += 110;
+    }
+    cases.push({
+      expected: "ambush",
+      note: "short zigzag of " + (n - 1) + " legs, amplitude " + amp,
+      ctx: i % 2 === 0 ? context(0) : groupContext(),
+      points: stroke(short, 64, J, rnd),
+    });
+  }
   // that would collide if reversals were counted loosely.
   for (let i = 0; i < 5; i++) {
     cases.push({

@@ -55,27 +55,54 @@ export type SquadView = {
 /** A straight line held briefly, waiting to see if a parallel one follows. */
 export type PendingLine = { readonly a: Point; readonly b: Point } | null;
 
-/**
+ /**
  * How many times a stroke genuinely doubles back.
  *
  * Measured as sign changes in the turn at each interior vertex of the COARSE
  * simplification, and only for turns sharp enough to be deliberate. A hand
  * wobbling along a straight line changes turn sign constantly, and counting
  * those would make every march an ambush.
+ *
+ * The sharpness bar is a parameter because a route bending round obstacles
+ * and a zigzag both reverse repeatedly, and differ in HOW HARD each reversal
+ * turns: detour bends run 55-90 degrees, zigzag teeth 80-150. Counting every
+ * bend over 0.9 rad is the wide net; counting only bends over SHARP_TURN is
+ * the strict one that detours never satisfy twice in a row.
  */
-function reversals(simple: readonly Point[]): number {
-  if (simple.length < 4) return 0;
-  let n = 0;
-  let last = 0;
-  for (let i = 1; i + 1 < simple.length; i++) {
-    const t = turnAt(simple, i);
-    if (Math.abs(t) < 0.9) continue;
-    const sign = t > 0 ? 1 : -1;
-    if (last !== 0 && sign !== last) n++;
-    last = sign;
-  }
-  return n;
-}
+ function reversals(simple: readonly Point[], minTurn = 0.9): number {
+   if (simple.length < 4) return 0;
+   let n = 0;
+   let last = 0;
+   for (let i = 1; i + 1 < simple.length; i++) {
+     const t = turnAt(simple, i);
+     if (Math.abs(t) < minTurn) continue;
+     const sign = t > 0 ? 1 : -1;
+     if (last !== 0 && sign !== last) n++;
+     last = sign;
+   }
+   return n;
+ }
+
+ /** A bend sharp enough that a route merely weaving round obstacles never makes two in a row. */
+ const SHARP_TURN = 1.6;
+
+ /**
+ * Zigzag teeth are short; route legs are long. Mean length of the coarse
+ * simplification's legs, in world units: a shallow-toothed zigzag (bends too
+ * gentle for SHARP_TURN) still reads as teeth when its legs average under
+ * SHORT_TEETH, while a weaving march's legs run several times that. Tall
+ * zigzags do not need this -- their teeth are sharp enough for the strict
+ * count -- which is fortunate, because their legs are relatively long.
+ */
+ const SHORT_TEETH = 280;
+ function meanLeg(simple: readonly Point[]): number {
+   if (simple.length < 2) return 0;
+   let total = 0;
+   for (let i = 1; i < simple.length; i++) {
+     total += Math.hypot(simple[i].x - simple[i - 1].x, simple[i].y - simple[i - 1].y);
+   }
+   return total / (simple.length - 1);
+ }
 
 /** Does this stroke run back along the one just drawn? */
 function retraces(raw: readonly Point[], prev: readonly number[]): boolean {
@@ -177,7 +204,7 @@ const RETREAT_GAIN = 60;
 /** Endpoint gap over path length below which an open stroke counts as straight. */
 const STRAIGHT_RATIO = 0.9;
 /** Two lines within this angle of each other count as parallel. */
-const PARALLEL_TOLERANCE = 0.35;
+const PARALLEL_TOLERANCE = 0.45;
 /**
  * A closed shape filling less than this much of its convex hull has a real
  * notch cut into it, i.e. it is a heart rather than a ring. See hullFill.
@@ -488,7 +515,7 @@ export function recognize(raw: readonly Point[], ctx: GestureContext): Recognize
     }
   }
 
-  // 2b. Ambush. A zigzag -- three or more genuine direction reversals.
+  // 2b. Ambush. A zigzag -- genuine direction reversals, twice or more.
   //
   //     Chosen because NOTHING else in the vocabulary reverses direction more
   //     than once: a march is straight or gently swept, a glyph is one or two
@@ -496,14 +523,36 @@ export function recognize(raw: readonly Point[], ctx: GestureContext): Recognize
   //     coarse simplification is what keeps a shaky straight line from
   //     accumulating false ones.
   //
+  //     An open stroke needs only two: a four-leg zigzag has three interior
+  //     turns, and reversals count sign CHANGES between consecutive turns, so
+  //     it tops out at two. Asking three of every stroke meant no honest
+  //     four-leg zigzag could ever read as an ambush. A closed stroke still
+  //     needs three, because hearts and lumpy loops are closed and briefly
+  //     double back in the noise -- the extra reversal is what keeps them out.
+  //
   //     Deliberately NOT gated on the stroke being open. A tall zigzag has a
   //     long path between endpoints that are close together, so the closed test
   //     calls it closed and it fell through to the heart -- a zigzag was being
   //     read as "stand down". Repeated reversal is the stronger signal by far:
   //     a ring turns steadily one way and a heart has a single cusp, so neither
   //     reverses three times.
-  if (reversals(simple) >= 3) {
-    return { kind: "ambush", squads: subjects.slice() };
+  //
+  //     An OPEN stroke additionally has to look like TEETH, not a route bending
+  //     round obstacles: a march weaving right-left-right reverses twice too.
+  //     Teeth are either sharp (two bends over SHARP_TURN in a row, which a
+  //     55-90 degree detour never manages) or short (mean coarse leg under
+  //     SHORT_TEETH, where a detour's legs run several times that). Either
+  //     property suffices because the two cover opposite corners: tall teeth
+  //     are sharp but relatively long, shallow teeth are short but gentle.
+  //     Boundary this accepts: a large shallow zigzag (long legs, gentle
+  //     bends) reads as a march. That shape is genuinely ambiguous -- it IS
+  //     what a weaving route looks like -- and the teeth sizes the fuzz and
+  //     corpus draw pin which side of it each test covers.
+  const rev = reversals(simple);
+  const teeth =
+     closed || reversals(simple, SHARP_TURN) >= 2 || meanLeg(simple) < SHORT_TEETH;
+  if (rev >= (closed ? 3 : 2) && teeth) {
+     return { kind: "ambush", squads: subjects.slice() };
   }
 
   // 2c. Feint. A stroke that retraces the route just drawn, within the same
@@ -524,8 +573,14 @@ export function recognize(raw: readonly Point[], ctx: GestureContext): Recognize
   //    more selected" made that impossible. Safe to resolve this early because
   //    a heart and a ring are separated by how much of its own convex hull the
   //    shape fills, with a wide margin: rings fill 0.98 to 1.00 of theirs,
-  //    hearts 0.93.
-  if (closed && span > scale && hullFill(raw) < HEART_HULL_FILL) {
+  //    hearts 0.93. Hull fill alone is not enough once hands get shaky,
+  //    though: a lumpy ring or a small loop dents its hull all over and
+  //    slides under the fill bar, so a wobbly patrol read as "stand down".
+  //    A heart is not merely dented, it has ONE real notch -- the cut between
+  //    its lobes -- while lumps spread their deficit across many pockets.
+  //    hasNotch checks exactly that, and a closed stroke without one falls
+  //    through to hold or patrol instead.
+  if (closed && span > scale && hullFill(raw) < HEART_HULL_FILL && hasNotch(raw)) {
     return { kind: "recover", squads: subjects.slice() };
   }
 
@@ -680,6 +735,60 @@ function enclosedAreaOfLocal(pts: readonly Point[]): number {
     a += p.x * q.y - q.x * p.y;
   }
   return Math.abs(a) / 2;
+}
+
+/**
+ * The two deepest pockets of a closed stroke: each raw point is assigned to
+ * its nearest hull edge, and each edge reports its worst depth, as fractions
+ * of the stroke's span. A heart has ONE deep pocket -- the notch between its
+ * lobes, about a fifth of its span -- and nothing else like it. A lumpy ring
+ * or loop has several shallow dents of comparable depth, so the deepest and
+ * the second deepest come out near each other.
+ *
+ * Measured over the fuzz harness: hearts keep deep >= 0.16 and a deep-second
+ * gap >= 0.09 at every tier; plain rings never clear 0.05 on either. Lumpy
+ * loops overlap a heart on EITHER axis at awful tiers, but not on both at
+ * once short of strokes no human would call a loop any more.
+ */
+function pocketDepths(pts: readonly Point[]): { deep: number; second: number } {
+  const hull = convexHull(pts);
+  if (hull.length < 3) return { deep: 0, second: 0 };
+  const span = bboxSpan(pts);
+  if (span < 1e-6) return { deep: 0, second: 0 };
+  const per = new Array<number>(hull.length).fill(0);
+  for (const p of pts) {
+    let best = Infinity;
+    let edge = 0;
+    for (let i = 0; i < hull.length; i++) {
+      const a = hull[i];
+      const b = hull[(i + 1) % hull.length];
+      const dx = b.x - a.x;
+      const dy = b.y - a.y;
+      const len2 = dx * dx + dy * dy;
+      let t = len2 > 0 ? ((p.x - a.x) * dx + (p.y - a.y) * dy) / len2 : 0;
+      if (t < 0) t = 0;
+      else if (t > 1) t = 1;
+      const d = Math.hypot(p.x - (a.x + dx * t), p.y - (a.y + dy * t));
+      if (d < best) {
+        best = d;
+        edge = i;
+      }
+    }
+    if (best > per[edge]) per[edge] = best;
+  }
+  per.sort((a, b) => b - a);
+  return { deep: per[0] / span, second: per[1] / span };
+}
+
+/**
+ * Does this closed stroke cut one real notch into its own hull -- a heart --
+ * rather than denting it all over like a lumpy ring or loop? Needs both a
+ * deep pocket and daylight between it and the next deepest, because awful
+ * hands dig one heart-like dent into loops that are otherwise evenly lumpy.
+ */
+function hasNotch(pts: readonly Point[]): boolean {
+  const { deep, second } = pocketDepths(pts);
+  return deep > 0.12 && deep - second > 0.06;
 }
 
 /** Are two segments parallel (in either direction) within tolerance? */

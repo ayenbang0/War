@@ -21,7 +21,7 @@
 
 import { atan2, clamp, cos, dist, floor, max, min, PI, rotateToward, round, sin, sqrt, TAU } from "./math.ts";
 import { Rng, Stream } from "./rng.ts";
-import { OrderQueue, SETUP_ORDER_KINDS, type Order } from "./orders.ts";
+import { OrderQueue, SETUP_ORDER_KINDS, isGroupToken, type Order } from "./orders.ts";
 import { generateTerrain, isGate, isWork, Terrain, TerrainGrid, TERRAIN_INFO, TILE_SIZE, type TerrainType } from "./terrain.ts";
 import { FIRE_TILE_DPS, igniteDisc, stepFire } from "./fire.ts";
 import { gateTiles, raiseSiegeWorks, siegeDamage, type SiegeWorks } from "./siege.ts";
@@ -485,6 +485,17 @@ export class World {
   private readonly neighbours: Int32Array;
   private readonly watchers: Int32Array;
   private nextId = 1;
+  /**
+   * Group ids by the token that ordered them into existence, per player.
+   *
+   * Filled when a "group" order applies; read when a later order names the
+   * token as its squad. Deliberately NOT hashed: it is derived from the order
+   * log and the groups, both of which are hashed, so two peers that applied
+   * one order stream hold the same map. Entries for disbanded companies
+   * linger, and resolve to nothing -- a token for a dead company behaves like
+   * an unknown one, which applyOrder ignores.
+   */
+  private readonly groupIdsByToken = new Map<number, Map<number, number>>();
   /** Cached stats per soldier, resolved once at spawn. */
   private readonly statsOf: Stats[] = [];
 
@@ -689,6 +700,34 @@ export class World {
   groupById(id: number): Group | undefined {
     for (const g of this.groups) if (g.id === id) return g;
     return undefined;
+  }
+
+  /**
+   * The group id a player's token ordered into existence, or undefined when
+   * the token is unknown -- never issued, or issued for men who were all
+   * dead or never that player's. A token for a disbanded company also
+   * resolves to nothing: the id is gone from groups, so there is no company
+   * left to command.
+   *
+   * Postcondition: a defined return is always the id of a company that exists
+   * right now, so callers never need a second lookup to check.
+   */
+  groupIdForToken(player: number, token: number): number | undefined {
+    const id = this.groupIdsByToken.get(player)?.get(token);
+    if (id === undefined) return undefined;
+    return this.groupById(id) === undefined ? undefined : id;
+  }
+
+  /**
+   * Map an order's squad to a real group id. Plain ids (and the "no company"
+   * -1 that ground-targeted abilities carry) pass through untouched; tokens
+   * resolve through the per-player map. Returns undefined for an unknown
+   * token, which the caller ignores -- a documented no-op, identical on
+   * every peer fed the same order stream.
+   */
+  private resolveSquad(player: number, squad: number): number | undefined {
+    if (!isGroupToken(squad)) return squad;
+    return this.groupIdForToken(player, squad);
   }
 
   /** Remove one soldier from whatever group holds it, disbanding if it empties. */
@@ -998,8 +1037,22 @@ export class World {
   private applySetupOrders(): void {
     for (const order of this.orders.drainKinds(this.tick, SETUP_ORDER_KINDS)) {
       if (order.kind === "place") this.applyPlace(order.player, order.squad, order.x, order.y);
-      else if (order.kind === "formation") this.applyOrder(order);
+      else this.applyOrder(order);
     }
+  }
+
+  /**
+   * Apply the setup orders due now, outside a tick. While deploying the clock
+   * is held, so draining the due setup orders early changes nothing about
+   * what applies -- only when the pen sees it. The commander calls this after
+   * issuing a setup order (a lasso, a formation glyph) so the company it
+   * just raised exists at once instead of a frame later. Every state change
+   * still originates from an order in the queue; this only moves the drain
+   * that step() would have run on the next frame.
+   */
+  flushSetup(): void {
+    if (!this.deploying) return;
+    this.applySetupOrders();
   }
 
   /**
@@ -1008,7 +1061,8 @@ export class World {
    * on, so a company is never dropped half into a river (audit FL-01).
    */
   private applyPlace(player: number, squad: number, x: number, y: number): void {
-    const g = this.groupById(squad);
+    const id = this.resolveSquad(player, squad);
+    const g = id === undefined ? undefined : this.groupById(id);
     if (!g || g.player !== player) return;
     const s = this.soldiers;
     let cx = 0;
@@ -1042,6 +1096,10 @@ export class World {
   }
 
   private applyOrder(order: Order): void {
+    if (order.kind === "group") {
+      this.applyGroup(order.player, order.men, order.token);
+      return;
+    }
     if (order.kind === "ability") {
       this.applyAbility(order.player, order.ability, order.x, order.y, order.squad);
       return;
@@ -1050,7 +1108,11 @@ export class World {
       this.applyGates(order.player, order.open);
       return;
     }
-    const g = this.groupById(order.squad);
+    // A token that never named a company -- never issued, or issued for men
+    // who were all dead or never this player's -- is a no-op. Documented on
+    // the "group" order; both peers ignore the same order the same way.
+    const id = this.resolveSquad(order.player, order.squad);
+    const g = id === undefined ? undefined : this.groupById(id);
     if (!g) return;
     // A recovering group has stood down and is not taking orders. Enforced in
     // the simulation, not the UI, so it binds the AI and replayed logs equally.
@@ -1118,6 +1180,25 @@ export class World {
         g.recoverUntil = this.tick + RECOVER_LOCK_SECONDS * TICK_RATE;
         return;
     }
+  }
+
+  /**
+   * Form the company a "group" order asks for, and bind its id to the
+   * order's token for this player. Runs at the order's tick, in the queue's
+   * (tick, player, seq) order, so a group order issued before a march in the
+   * same tick is always applied first and the march's token resolves. When
+   * no man listed is alive and this player's, createGroup makes nothing and
+   * the token stays unknown -- later orders naming it are no-ops.
+   */
+  private applyGroup(player: number, men: readonly number[], token: number): void {
+    const g = this.createGroup(player, men);
+    if (!g) return;
+    let byPlayer = this.groupIdsByToken.get(player);
+    if (byPlayer === undefined) {
+      byPlayer = new Map();
+      this.groupIdsByToken.set(player, byPlayer);
+    }
+    byPlayer.set(token, g.id);
   }
 
   /**
@@ -2809,7 +2890,8 @@ export class World {
     if (id === "charge") {
       // Given TO a company: it goes in at the run and hits far harder, at the
       // cost of its dressing while it does.
-      const g = this.groupById(squad);
+      const resolved = this.resolveSquad(player, squad);
+      const g = resolved === undefined ? undefined : this.groupById(resolved);
       if (!g) return;
       g.chargeUntil = this.tick + spec.duration * TICK_RATE;
       g.hasteUntil = this.tick + spec.duration * TICK_RATE;
@@ -2817,7 +2899,8 @@ export class World {
     }
 
     if (id === "muster" || id === "forcedMarch") {
-      const g = this.groupById(squad);
+      const resolved = this.resolveSquad(player, squad);
+      const g = resolved === undefined ? undefined : this.groupById(resolved);
       if (!g || g.player !== player) return;
       const s = this.soldiers;
       for (const m of g.members) {

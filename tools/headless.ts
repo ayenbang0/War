@@ -3422,6 +3422,10 @@ section("orders in practice");
       loop.push({ x: cx + M.cos(a) * 120, y: 1012 + M.sin(a) * 90 });
     }
     const said = cmd.commit(loop);
+    // Group formation is an order now: the company the loop raised applies on
+    // the next tick, like every order the pen issues mid-battle.
+    w.step();
+    w.step();
     const mine = w.groups.filter((q) => q.player === 0);
     check("a loop round part of a company carves those men out", mine.length === 2,
       mine.length + " companies, said: " + said);
@@ -3456,6 +3460,10 @@ section("orders in practice");
       loop.push({ x: g.anchorX + M.cos(a2) * 60, y: g.anchorY - 26 + M.sin(a2) * 34 });
     }
     const said = cmd.commit(loop);
+    // Group formation is an order now: the carved company applies on the next
+    // tick, like every order the pen issues mid-battle.
+    w.step();
+    w.step();
     check("a tight loop begun ON a company still carves rather than re-forming it",
       said.startsWith("split off"), said);
     check("and the company it came from kept its shape",

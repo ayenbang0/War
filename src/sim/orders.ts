@@ -16,6 +16,25 @@
 import type { FormationShape } from "./formations.ts";
 import type { AbilityId } from "../content/abilities.ts";
 
+/**
+ * Where group tokens live. A token names a company that has been ordered into
+ * existence but whose order has not applied yet, so the pen can select it and
+ * give it orders before the sim has assigned it a real group id.
+ *
+ * Tokens are negative and far below every other handle: loose-soldier handles
+ * are -(soldier + 1), so they sit in [-capacity, -1], and group ids and the
+ * "no company" squad (-1, used by ground-targeted abilities) are above that.
+ * A new token must be strictly smaller than every token its player has used
+ * before -- the commander keeps a per-player decreasing counter -- so two
+ * tokens from one player never collide, and tokens from different players
+ * never meet because every order is stamped with its player.
+ */
+export const GROUP_TOKEN_BASE = -1000000;
+
+/** True for a squad handle that is a group token rather than a real id. */
+export function isGroupToken(squad: number): boolean {
+  return squad <= GROUP_TOKEN_BASE;
+}
 export type OrderBody =
   /** Walk the route. Paths are world-space [x0, y0, x1, y1, ...]. */
   | { kind: "move"; squad: number; path: readonly number[] }
@@ -60,20 +79,33 @@ export type OrderBody =
    * shut (World.applyGates, docs/PROVISIONAL.md K10.1). Not a gesture -- the
    * pen vocabulary stays as it is -- but a key, named on the HUD (K10.15).
    */
-  | { kind: "gates"; open: boolean };
+  | { kind: "gates"; open: boolean }
+  /**
+   * Form a company from the listed soldiers, and bind it to `token` for
+   * this player. Later orders from the same player may name the token as
+   * their squad -- even in the same tick, since the queue applies orders in
+   * (tick, player, seq) order and the group order is always issued first.
+   * An order naming an unknown token (never issued, or issued for men who
+   * were all dead or never yours) is ignored: a documented no-op. It cannot
+   * desync, because both peers ignore the same order the same way.
+   */
+  | { kind: "group"; men: number[]; token: number };
 
 export type OrderKind = OrderBody["kind"];
 
 export const ORDER_KINDS: readonly OrderKind[] = [
   "move", "attack", "hold", "formation", "retreat", "patrol", "recover",
-  "ambush", "feint", "ability", "place", "gates",
+  "ambush", "feint", "ability", "place", "gates", "group",
 ];
 
 /**
  * Orders that arrange the board rather than command a battle. They are the
- * only ones the world applies while deploying; see World.step.
+ * only ones the world applies while deploying; see World.step. "group" is
+ * one of them: drawing a loop while setting out raises the company at once,
+ * so its dressing and placing orders -- stamped for the same held tick --
+ * resolve against a company that already exists.
  */
-export const SETUP_ORDER_KINDS: readonly OrderKind[] = ["place", "formation"];
+export const SETUP_ORDER_KINDS: readonly OrderKind[] = ["place", "formation", "group"];
 
 export type Order = OrderBody & {
   /** Tick at which this order takes effect. */

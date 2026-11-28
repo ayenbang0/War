@@ -20,6 +20,8 @@ import { provingGround } from "../src/content/levels/proving-ground.ts";
 import { UNIT_TYPES, type UnitTypeId } from "../src/content/unit-types.ts";
 import { TILE_SIZE } from "../src/sim/terrain.ts";
 import type { Order } from "../src/sim/orders.ts";
+import { GROUP_TOKEN_BASE } from "../src/sim/orders.ts";
+import { Commander } from "../src/input/commander.ts";
 import * as M from "../src/sim/math.ts";
 import { LEVELS } from "../src/content/levels/index.ts";
 import { defaultArmy } from "../src/content/army.ts";
@@ -311,6 +313,132 @@ export function runLockstep(): { ok: boolean; checks: Check[] } {
       add("a recorded log reproduces a siege", hashWorld(replayed) === hashWorld(a),
         hashWorld(a) + " vs " + hashWorld(replayed));
     }
+  }
+
+  // -- 7. group formation travels as orders ---------------------------------
+  //
+  // The pen used to form companies by writing straight into the world, handing
+  // out group ids on the spot. Two peers issuing different local groups would
+  // hand the same ids to different men and diverge. Now a lasso is a "group"
+  // order like any other: one peer drives a lasso-then-march through its
+  // commander, EVERYTHING crosses as orders, and a token that names nothing
+  // is ignored the same way everywhere.
+  {
+    const a = peer(false);
+    const b = peer(false);
+    const log: Order[] = [];
+    const send = a.orders.issue.bind(a.orders);
+    a.orders.issue = ((body: Parameters<typeof send>[0], player: number, tick: number) => {
+      const o = send(body, player, tick);
+      log.push(o);
+      return o;
+    }) as typeof a.orders.issue;
+
+    const cmd = new Commander(a, 0);
+    const dozen = a.soldiersOf(0).slice(0, 12);
+    let cx = 0;
+    let cy = 0;
+    for (const m of dozen) { cx += a.soldiers.x[m]; cy += a.soldiers.y[m]; }
+    cx /= dozen.length;
+    cy /= dozen.length;
+    let spread = 0;
+    for (const m of dozen) {
+      spread = M.max(spread, M.hypot(a.soldiers.x[m] - cx, a.soldiers.y[m] - cy));
+    }
+    const loop: { x: number; y: number }[] = [];
+    for (let i = 0; i <= 40; i++) {
+      const t = (i / 40) * M.PI * 2;
+      loop.push({ x: cx + M.cos(t) * (spread + 60), y: cy + M.sin(t) * (spread + 60) });
+    }
+    const lassoSaid = cmd.commit(loop);
+    // Start the march clear of every living thing, so the stroke can only be
+    // read as acting on what is already held: the pending company. The far end
+    // stays clear of the enemy, so it stays a march and not a charge.
+    const W = a.terrain.worldWidth;
+    const H = a.terrain.worldHeight;
+    let start: { x: number; y: number } | null = null;
+    for (let gy = 200; gy < H - 700 && start === null; gy += 100) {
+      for (let gx = 200; gx < W - 200 && start === null; gx += 100) {
+        let dAll = Infinity;
+        let dFoe = Infinity;
+        let dFoeEnd = Infinity;
+        for (let i = 0; i < a.soldiers.count; i++) {
+          if (a.soldiers.alive[i] !== 1) continue;
+          const d = M.hypot(a.soldiers.x[i] - gx, a.soldiers.y[i] - gy);
+          if (d < dAll) dAll = d;
+          if (a.soldiers.player[i] === 1) {
+            if (d < dFoe) dFoe = d;
+            const de = M.hypot(a.soldiers.x[i] - gx, a.soldiers.y[i] - (gy + 400));
+            if (de < dFoeEnd) dFoeEnd = de;
+          }
+        }
+        if (dAll > 150 && dFoe > 400 && dFoeEnd > 500) start = { x: gx, y: gy };
+      }
+    }
+    if (start === null) throw new Error("lockstep: no clear ground for the march");
+    const march: { x: number; y: number }[] = [];
+    for (let i = 0; i <= 12; i++) march.push({ x: start.x, y: start.y + (i / 12) * 400 });
+    const marchSaid = cmd.commit(march);
+    // A lasso and the march behind it, stamped for the same tick: the queue
+    // applies them in (tick, player, seq) order, so the company exists by the
+    // time the march names its token.
+    const raised = log.find((o) => o.kind === "group");
+    const marched = log.find((o) => o.kind === "move");
+    add("a lasso and its march travel as orders",
+      !cmd.rejected && log.length === 2 &&
+      raised !== undefined && raised.kind === "group" &&
+      marched !== undefined && marched.kind === "move" &&
+      marched.squad === raised.token,
+      "lasso said " + JSON.stringify(lassoSaid) + ", march said " + JSON.stringify(marchSaid));
+
+    for (const o of log) b.orders.push(o);
+    let mx = 0;
+    let my = 0;
+    for (const m of dozen) { mx += a.soldiers.x[m]; my += a.soldiers.y[m]; }
+    mx /= dozen.length;
+    my /= dozen.length;
+    let diverged = -1;
+    for (let t = 0; t < 600; t++) {
+      a.step();
+      b.step();
+      if (t % 10 === 0 && hashWorld(a) !== hashWorld(b)) {
+        diverged = t;
+        break;
+      }
+    }
+    add("two peers stay identical through a token-resolved march", diverged < 0,
+    diverged >= 0 ? "diverged at tick " + diverged : "600 ticks, " + hashWorld(a));
+    const ga = a.groups.filter((g) => g.player === 0);
+    const gb = b.groups.filter((g) => g.player === 0);
+    add("the marched company exists on both with the same men",
+      ga.length === 1 && gb.length === 1 &&
+      ga[0].members.slice().sort((x, y) => x - y).join(",") ===
+      gb[0].members.slice().sort((x, y) => x - y).join(","),
+      ga.length + " vs " + gb.length + " companies");
+    let nx = 0;
+    let ny = 0;
+    for (const m of dozen) { nx += a.soldiers.x[m]; ny += a.soldiers.y[m]; }
+    nx /= dozen.length;
+    ny /= dozen.length;
+    add("the march actually moved them", M.hypot(nx - mx, ny - my) > 20,
+      M.hypot(nx - mx, ny - my).toFixed(1) + " units");
+
+    // A token that was never issued names no company on any peer. Both sides
+    // must ignore it the same way: identical hashes, and no company appears.
+    const before = a.groups.length;
+    const ghost: Order = {
+      kind: "move", squad: GROUP_TOKEN_BASE - 7, path: [cx, cy],
+      tick: a.tick + 1, player: 0, seq: 0,
+    };
+    a.orders.push(ghost);
+    b.orders.push({ ...ghost });
+    for (let t = 0; t < 30; t++) {
+      a.step();
+      b.step();
+    }
+    add("an order naming an unknown token is ignored on both peers",
+      hashWorld(a) === hashWorld(b) && a.groups.length === before && b.groups.length === before,
+      hashWorld(a) + " vs " + hashWorld(b));
   }
 
   return { ok: checks.every((c) => c.ok), checks };

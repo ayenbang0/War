@@ -532,6 +532,59 @@ section("bridges");
   check("the same fall puts every man in the same place on another peer", hashWorld(x.w) === hashWorld(y2.w));
 }
 
+// -- the wear list stays true ------------------------------------------------
+
+section("wear list");
+{
+  // A drowned bridge must leave the wear list: mutate resets its wear when the
+  // flood takes it, and a listed tile with zero wear claims a water tile is
+  // worn (this leaked: flood damage reset the wear but not the listing).
+  const w = siegeWorld({ floodAtSeconds: 5 });
+  const t = w.terrain;
+  let bridge = -1;
+  for (let i = 0; i < t.type.length; i++) {
+    if (t.type[i] === Terrain.Bridge) { bridge = i; break; }
+  }
+  check("the test field has a bridge to drown", bridge >= 0, "tile " + bridge);
+  if (bridge >= 0) {
+    t.damage(bridge % t.width, (bridge / t.width) | 0, 100);
+    for (let k = 0; k < TICK_RATE * 10 && !w.outcome; k++) w.step();
+    check("the flood took the battered span", t.type[bridge] === Terrain.Water,
+      "type " + t.type[bridge] + " at tick " + w.tick);
+    check("and the drowned span left the wear list", !t.worn.includes(bridge),
+      t.worn.length + " tiles still listed");
+    // The invariant in general, not just the drowned span: every listed tile
+    // is actually worn, so the count can never drift from the wear itself.
+    check("no listed tile stands at zero wear", t.worn.every((i) => t.wear[i] > 0),
+      t.worn.filter((i) => t.wear[i] === 0).length + " stale");
+  }
+
+  // A battered gate that swings keeps its wear AND its listing: opening and
+  // shutting it must never mend it, and must never drop it from the list the
+  // renderer reads its cracks from.
+  const g = siegeWorld();
+  g.terrain.damage(EAST, GATE_ROWS[1], 300);
+  const worn = g.terrain.wear[tileOf(g.terrain, EAST, GATE_ROWS[1])];
+  g.orders.issue({ kind: "gates", open: true }, 0, 0);
+  for (let k = 0; k < 3; k++) g.step();
+  g.orders.issue({ kind: "gates", open: false }, 0, g.tick);
+  for (let k = 0; k < 30 && g.terrain.typeAt(EAST, GATE_ROWS[1]) === Terrain.GateOpen; k++) g.step();
+  const gi = tileOf(g.terrain, EAST, GATE_ROWS[1]);
+  check("a swung gate keeps its wear", g.terrain.wear[gi] === worn, "wear " + g.terrain.wear[gi]);
+  check("and stays on the wear list", g.terrain.worn.includes(gi),
+    g.terrain.worn.length + " tiles listed");
+
+  // A wall battered to rubble is unworn rubble, not a worn wall: collapse must
+  // take it off the list with its strength.
+  const c = siegeWorld({}, false);
+  c.terrain.damage(EAST, 40 - 9, 100);
+  const ci = tileOf(c.terrain, EAST, 40 - 9);
+  check("a battered wall is listed while it stands", c.terrain.worn.includes(ci));
+  c.terrain.damage(EAST, 40 - 9, 1e9);
+  check("a fallen wall leaves the wear list", c.terrain.type[ci] === Terrain.Rubble && !c.terrain.worn.includes(ci),
+    "type " + c.terrain.type[ci]);
+}
+
 // -- 7. the invariant, under a destruction-heavy battle ------------------------
 
 section("nobody on water or in a wall");
