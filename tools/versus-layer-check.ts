@@ -50,10 +50,13 @@ class Mem implements Transport {
   private cs = new Set<() => void>();
   readonly selfId: string;
   readonly remoteId: string;
+  readonly state = "open" as const;
+  readonly reconnectDeadline = null;
   constructor(selfId: string, remoteId: string) { this.selfId = selfId; this.remoteId = remoteId; }
   send(m: WireMessage): void { const p = this.peer; queueMicrotask(() => { for (const h of [...p.hs]) h(m); }); }
   onMessage(h: (m: WireMessage) => void): Unsubscribe { this.hs.add(h); return () => { this.hs.delete(h); }; }
   onClose(h: () => void): Unsubscribe { this.cs.add(h); return () => { this.cs.delete(h); }; }
+  onReconnect(): Unsubscribe { return () => {}; }
   close(): void {}
 }
 const ta = new Mem("a", "b");

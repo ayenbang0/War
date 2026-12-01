@@ -14,6 +14,9 @@ import { COMMANDERS } from "../src/content/commanders.ts";
 import {
   VERSUS_BUDGET_MAX,
   VERSUS_BUDGET_MIN,
+  VERSUS_INPUT_DELAY_DEFAULT,
+  VERSUS_INPUT_DELAY_MAX,
+  VERSUS_INPUT_DELAY_MIN,
   VERSUS_MAPS,
   VERSUS_MODES,
   validateVersusSetup,
@@ -26,7 +29,10 @@ import type { OrderBody } from "../src/sim/orders.ts";
 import type { World } from "../src/sim/world.ts";
 import {
   DeploymentSession,
+  inputDelayForRtt,
   LockstepSession,
+  MAX_INPUT_DELAY,
+  MIN_INPUT_DELAY,
 } from "../src/net/session.ts";
 import { isHost, type Transport, type Unsubscribe, type WireMessage } from "../src/net/transport.ts";
 
@@ -66,6 +72,9 @@ class MemoryLink {
 class MemoryTransport implements Transport {
   readonly selfId: string;
   readonly remoteId: string;
+  /** This link never drops (tools/net-session.ts covers reconnects). */
+  readonly state = "open" as const;
+  readonly reconnectDeadline = null;
   private peer: MemoryTransport | null = null;
   private readonly handlers = new Set<(msg: WireMessage) => void>();
   private readonly closers = new Set<() => void>();
@@ -100,6 +109,10 @@ class MemoryTransport implements Transport {
     return () => {
       this.closers.delete(handler);
     };
+  }
+
+  onReconnect(): Unsubscribe {
+    return () => {};
   }
 
   close(): void {
@@ -167,6 +180,33 @@ function makePair(
     }
   }
   add("garbage setups throw", threw === garbage.length, threw + "/" + garbage.length + " threw");
+
+  // Both peers must run one input delay, so the setup carries it; an old
+  // setup without one plays at the default, and nonsense never builds.
+  add("a setup without inputDelay gets the default",
+    good.inputDelay === VERSUS_INPUT_DELAY_DEFAULT && VERSUS_INPUT_DELAY_DEFAULT === 3);
+  const withDelay = validateVersusSetup({ mapId: "open-field", modeId: "rout", seed: 1, budget: 140, inputDelay: 7 });
+  add("a legal inputDelay survives validation", withDelay.inputDelay === 7);
+  const badDelays: unknown[] = [0, 2, 11, 3.5, "4", null, -3];
+  let delayThrew = 0;
+  for (const inputDelay of badDelays) {
+    try {
+      validateVersusSetup({ mapId: "open-field", modeId: "rout", seed: 1, budget: 140, inputDelay });
+    } catch {
+      delayThrew++;
+    }
+  }
+  add("out-of-range inputDelays throw", delayThrew === badDelays.length, delayThrew + "/" + badDelays.length);
+  // The host's pick from a measured rtt must always validate on the guest.
+  let allLegal = MIN_INPUT_DELAY === VERSUS_INPUT_DELAY_MIN && MAX_INPUT_DELAY === VERSUS_INPUT_DELAY_MAX;
+  for (const rtt of [null, 0, 37, 120, 333, 900, 4000, 1e9]) {
+    try {
+      validateVersusSetup({ mapId: "open-field", modeId: "rout", seed: 1, budget: 140, inputDelay: inputDelayForRtt(rtt) });
+    } catch {
+      allLegal = false;
+    }
+  }
+  add("every rtt-picked inputDelay validates (session and setup bounds agree)", allLegal);
 }
 
 // -- 2. seats come from the transport, not from who clicked first ------------
@@ -228,6 +268,8 @@ function makePair(
     modeId: "rout",
     seed: 0xc0ffee,
     budget: 60,
+    // Not the default: both sessions must take it from the setup.
+    inputDelay: 5,
   });
   const config: BattleConfig = {
     mode: "battle",
@@ -243,8 +285,8 @@ function makePair(
   add("identical setups build identical worlds", hashWorld(wa) === hashWorld(wb));
 
   const { link, a, b } = makePair("aaaa", "bbbb");
-  const da = new DeploymentSession(a, wa, { player: 0 });
-  const db = new DeploymentSession(b, wb, { player: 1 });
+  const da = new DeploymentSession(a, wa, { player: 0, inputDelay: setup.inputDelay });
+  const db = new DeploymentSession(b, wb, { player: 1, inputDelay: setup.inputDelay });
 
   // Real setup orders through the real staging path: group, place, form.
   const stage = (d: DeploymentSession, w: World, player: number): void => {
@@ -284,6 +326,8 @@ function makePair(
   const sa = da.start();
   const sb = db.start();
   add("both peers apply the same deployment", hashWorld(wa) === hashWorld(wb));
+  add("both sessions run at the setup's inputDelay", sa.inputDelay === 5 && sb.inputDelay === 5,
+    "a=" + sa.inputDelay + " b=" + sb.inputDelay);
 
   // Both sides command for real: each drives its own groups at the enemy.
   const poolsOf = (w: World): number[][] => {

@@ -93,6 +93,12 @@ export class VersusBattle {
   /** Rematch setups arrive on the transport while a result is showing. */
   private readonly unsubMessage: () => void;
   private gone = false;
+  /**
+   * Match epoch on this transport: 0 for the lobby's match, +1 per rematch.
+   * Both peers rebuild once per setup message, so the counts agree; the
+   * sessions drop any other epoch's traffic (the last match's tail).
+   */
+  private epoch = 0;
 
   constructor(env: VersusEnv, transport: Transport, setup: VersusSetup, root: HTMLElement, onExit: () => void) {
     this.env = env;
@@ -125,13 +131,13 @@ export class VersusBattle {
       },
       canStep: () =>
         this.phase === "live" && this.session !== null && !this.session.done &&
-        !this.session.desynced && !this.session.peerLost && this.session.canAdvance(),
+        !this.session.desynced && !this.session.failed && !this.session.peerLost && this.session.canAdvance(),
       stepOnce: () => {
         this.session?.step();
       },
       stalled: () =>
         this.phase === "live" && this.session !== null && !this.session.done &&
-        !this.session.desynced && !this.session.peerLost && !this.session.canAdvance(),
+        !this.session.desynced && !this.session.failed && !this.session.peerLost && !this.session.canAdvance(),
       markReady: () => this.markReady(),
       overlay: (ctx, cam) => this.drawGhosts(ctx, cam),
     };
@@ -148,7 +154,10 @@ export class VersusBattle {
     // The layer builds the world it renders; the session must drive that same object.
     this.deployment = new DeploymentSession(this.transport, this.layer.world, {
       player,
+      epoch: this.epoch,
+      inputDelay: this.setup.inputDelay,
       onPeerLost: () => this.showLeft(),
+      onError: (reason) => this.showFailed(reason),
     });
     this.layer.start();
     this.showDeployBar();
@@ -206,6 +215,7 @@ export class VersusBattle {
       this.session = this.deployment.start({
         onDesync: (tick, local, remote) => this.showDesync(tick, local, remote),
         onPeerLost: () => this.showLeft(),
+        onError: (reason) => this.showFailed(reason),
       });
     } catch (err) {
       this.failDeployment(err);
@@ -391,6 +401,30 @@ export class VersusBattle {
     });
   }
 
+  /** The peer broke the protocol (a session's onError): the match cannot go on. */
+  private showFailed(reason: string): void {
+    if (this.phase === "over" || this.gone) return;
+    this.phase = "over";
+    console.error("versus: match halted:", reason);
+    this.showModal((box) => {
+      const doc = this.env.win.document;
+      const h = doc.createElement("h2");
+      h.className = "versus-verdict versus-desync";
+      h.textContent = "CONNECTION ERROR";
+      const p = doc.createElement("p");
+      p.className = "versus-detail";
+      p.textContent = "The match stopped: " + reason + ".";
+      const leave = doc.createElement("button");
+      leave.type = "button";
+      leave.textContent = "Back to lobby";
+      leave.addEventListener("click", () => {
+        this.dispose();
+        this.onExit();
+      });
+      box.append(h, p, leave);
+    });
+  }
+
   private confirmLeave(): void {
     if (this.modal || this.gone) return;
     this.showModal((box) => {
@@ -447,10 +481,9 @@ export class VersusBattle {
   }
 
   /**
-   * Back to deployment on the same transport. The channel is reliable and
-   * ordered, so everything the old match sent arrives before this setup and
-   * is consumed by the old (now disposed) sessions -- nothing leaks into the
-   * new deployment's early-message buffer.
+   * Back to deployment on the same transport, one epoch on. A peer still
+   * finishing the old match can keep sending its batches after we rebuild;
+   * they carry the old epoch, so the new sessions drop them.
    */
   private rebuild(next: VersusSetup): void {
     if (this.poll !== null) this.env.win.clearInterval(this.poll);
@@ -463,6 +496,7 @@ export class VersusBattle {
     this.layer?.teardown();
     this.layer = null;
     this.setup = next;
+    this.epoch++;
     this.start();
   }
 

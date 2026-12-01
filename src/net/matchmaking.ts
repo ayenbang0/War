@@ -5,12 +5,14 @@
  * both players call `connect(code)`. Whoever's `peerId` sorts lower is the
  * host (`isHost` in transport.ts); the host owns the match setup.
  *
- * NAT note: two browsers behind symmetric NATs (or restrictive TURN-less
- * networks) cannot establish a direct WebRTC path. Pass public TURN servers via
- * `ConnectOptions.turnConfig` in that case; without TURN such pairs fail with
- * `peer-connect-failed` (Trystero reports `turnConfigured: false` in the
- * underlying error). Hosted play at aydenyang.com/War should document where to
- * obtain TURN credentials when this error appears.
+ * NAT: two browsers find each other over Nostr relays, then need a network
+ * path between them. STUN ({@link DEFAULT_ICE_SERVERS}) finds a direct path
+ * through most home routers; two strict NATs (many school, office and mobile
+ * networks) need a TURN relay to carry the traffic. Before joining, connect()
+ * asks the site for short-lived TURN credentials at `./ice` (served by
+ * worker.ts at aydenyang.com/War/ice; see docs/DEPLOY.md) and adds whatever
+ * comes back. Without TURN such pairs fail with `peer-connect-failed`, whose
+ * message explains it in plain words.
  */
 
 import { joinRoom } from "trystero";
@@ -25,6 +27,26 @@ export const APP_ID = "aydenyang.com/War";
 const ROOM_PREFIX = "war-";
 /** How long `connect` waits for the remote peer before giving up. */
 export const DEFAULT_CONNECT_TIMEOUT_MS = 60_000;
+/**
+ * After Trystero reports that the WebRTC path to a found peer failed, how
+ * long to keep waiting for one of its own redials to get through.
+ */
+export const PEER_CONNECT_GRACE_MS = 15_000;
+/** How long to wait for `./ice` (TURN credentials) before joining without it. */
+export const ICE_FETCH_TIMEOUT_MS = 3_000;
+/**
+ * Nostr relays used for discovery. Trystero takes this many from its default
+ * list, shuffled by the app id -- so both players pick the SAME relays -- and
+ * a match needs only one of them to be up. Its default is 5; public relays
+ * come and go, so a few more buy headroom for a handful more sockets.
+ */
+export const RELAY_REDUNDANCY = 8;
+
+/** STUN servers: enough for a direct path through most home NATs. */
+export const DEFAULT_ICE_SERVERS: readonly RTCIceServer[] = [
+  { urls: "stun:stun.cloudflare.com:3478" },
+  { urls: "stun:stun.l.google.com:19302" },
+];
 
 /** Closed set of ways `connect` can fail. */
 export type MatchmakingFailureReason = "timeout" | "room-full" | "relay-failed" | "peer-connect-failed";
@@ -41,16 +63,47 @@ export class MatchmakingError extends Error {
   }
 }
 
+/** Where connect() is, for a progress line in the lobby. */
+export type ConnectPhase =
+  /** Fetching relay (TURN) credentials from the site. */
+  | "preparing"
+  /** Connecting to the matchmaking relays. */
+  | "joining-relays"
+  /** In the room, nobody else here yet. */
+  | "waiting-for-opponent"
+  /** Someone is in the room; the direct connection to them is not up yet. */
+  | "connecting-to-opponent";
+
+/** A one-line, human-readable status for a phase. */
+export function describeConnectPhase(phase: ConnectPhase): string {
+  switch (phase) {
+    case "preparing":
+      return "Preparing the connection…";
+    case "joining-relays":
+      return "Joining the matchmaking relays…";
+    case "waiting-for-opponent":
+      return "Waiting for your opponent to join…";
+    case "connecting-to-opponent":
+      return "Found your opponent — connecting…";
+  }
+}
+
 export interface ConnectOptions {
   /** Milliseconds to wait for the remote peer; default 60s. */
   timeoutMs?: number;
-  /**
-   * TURN servers for symmetric-NAT pairs. Without these, peers that cannot
-   * find a direct path fail with `peer-connect-failed`.
-   */
+  /** Extra TURN servers, on top of whatever `./ice` returns. */
   turnConfig?: TurnServerConfig[];
-  /** Extra ICE servers / policies beyond the Trystero defaults. */
+  /** RTC overrides. `iceServers` here REPLACES {@link DEFAULT_ICE_SERVERS}. */
   rtcConfig?: RTCConfiguration;
+  /**
+   * Where to fetch TURN credentials (`{ iceServers }` JSON), relative to the
+   * page; default `"./ice"`. `null` skips the fetch.
+   */
+  iceUrl?: string | null;
+  /** Called as connect() moves through its phases (never after it settles). */
+  onProgress?: (phase: ConnectPhase) => void;
+  /** Reconnect grace for the transport; see trystero-transport.ts. */
+  reconnectGraceMs?: number;
 }
 
 /**
@@ -101,20 +154,129 @@ export function passwordForCode(code: string): string {
   return "war-v1-" + normalizeRoomCode(code);
 }
 
-function toMatchmakingError(error: RoomError): MatchmakingError {
-  switch (error.code) {
-    case "room-full":
-      return new MatchmakingError("room-full", "both seats in this match are taken", error);
-    case "relay-failed":
-      return new MatchmakingError("relay-failed", "could not reach the relay network", error);
-    case "peer-connect-failed":
-      return new MatchmakingError("peer-connect-failed", "no WebRTC path to the peer (TURN may be needed)", error);
-    default:
-      // Closed union: ban/decrypt/handshake/peer/identity/plugin failures all
-      // mean the peer never became reachable, with the original kept in detail.
-      return new MatchmakingError("peer-connect-failed", `could not connect to the peer (${error.code})`, error);
+// -- ICE servers -----------------------------------------------------------------
+
+function isUrlList(value: unknown): value is string | string[] {
+  if (typeof value === "string") return value.length > 0;
+  return Array.isArray(value) && value.length > 0 && value.every((u) => typeof u === "string" && u.length > 0);
+}
+
+/**
+ * Validate an `./ice` response body: `{ iceServers: RTCIceServer[] }`. Keeps
+ * only well-formed entries (urls as a string or string list; username and
+ * credential, when present, strings) and copies just those fields, so a
+ * broken or hostile response can never reach RTCPeerConnection.
+ */
+export function parseIceServers(body: unknown): RTCIceServer[] {
+  if (typeof body !== "object" || body === null) return [];
+  const list = (body as { iceServers?: unknown }).iceServers;
+  // Cloudflare's older credential endpoint answered with one object, not a list.
+  const entries = Array.isArray(list) ? list : typeof list === "object" && list !== null ? [list] : [];
+  const out: RTCIceServer[] = [];
+  for (const entry of entries) {
+    if (typeof entry !== "object" || entry === null) continue;
+    const { urls, username, credential } = entry as Record<string, unknown>;
+    if (!isUrlList(urls)) continue;
+    if (username !== undefined && typeof username !== "string") continue;
+    if (credential !== undefined && typeof credential !== "string") continue;
+    out.push({
+      urls: Array.isArray(urls) ? [...urls] : urls,
+      ...(username !== undefined ? { username } : {}),
+      ...(credential !== undefined ? { credential } : {}),
+    });
+  }
+  return out;
+}
+
+/**
+ * Fetch TURN credentials from the site. Never throws: any failure (no such
+ * route in dev or on GitHub Pages, a timeout, bad JSON) yields `[]`, and the
+ * match goes ahead on STUN alone.
+ *
+ * @param url - Relative to the page (`document.baseURI`), or absolute.
+ * @param timeoutMs - Abort after this long; default 3 s.
+ */
+export async function fetchIceServers(url = "./ice", timeoutMs = ICE_FETCH_TIMEOUT_MS): Promise<RTCIceServer[]> {
+  if (typeof fetch !== "function") return [];
+  let target: string;
+  try {
+    const base = typeof document !== "undefined" ? document.baseURI : undefined;
+    target = new URL(url, base).toString();
+  } catch {
+    return [];
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const response = await fetch(target, {
+      signal: controller.signal,
+      cache: "no-store",
+      headers: { accept: "application/json" },
+    });
+    if (!response.ok) return [];
+    return parseIceServers(await response.json());
+  } catch {
+    return [];
+  } finally {
+    clearTimeout(timer);
   }
 }
+
+// -- failures --------------------------------------------------------------------
+
+const NO_PATH_ADVICE =
+  "This usually means one of your networks (school, office, some mobile or hotel Wi-Fi) blocks direct " +
+  "player-to-player connections. Try a different network — a phone hotspot often works.";
+
+/** The failure for a peer we found but could not reach. */
+function noPathError(turnConfigured: boolean, detail?: unknown): MatchmakingError {
+  return new MatchmakingError(
+    "peer-connect-failed",
+    turnConfigured
+      ? "Found your opponent, but could not connect to them, not even through the relay server. " + NO_PATH_ADVICE
+      : "Found your opponent, but your two networks would not let a direct connection through, and no relay " +
+          "(TURN) server is available to carry the game between them. " + NO_PATH_ADVICE,
+    detail,
+  );
+}
+
+/** Turn a Trystero room error into the failure the player sees. */
+export function toMatchmakingError(error: RoomError, turnConfigured: boolean): MatchmakingError {
+  switch (error.code) {
+    case "room-full":
+      return new MatchmakingError("room-full", "That room already has two players. Make a new code.", error);
+    case "relay-failed":
+      return new MatchmakingError(
+        "relay-failed",
+        "Could not reach any of the matchmaking relays. Check your internet connection; some networks block " +
+          "them, so another network may work.",
+        error,
+      );
+    case "peer-connect-failed":
+      return noPathError(error.turnConfigured, error);
+    case "decrypt-failed":
+      return new MatchmakingError(
+        "peer-connect-failed",
+        "Someone is in that room, but on a different version of the game. Both players should reload the page.",
+        error,
+      );
+    default:
+      // ban/handshake/peer/identity/plugin failures all mean the peer never
+      // became reachable, with the original kept in detail.
+      return new MatchmakingError(
+        "peer-connect-failed",
+        `Could not connect to your opponent (${error.code}).` + (turnConfigured ? "" : " " + NO_PATH_ADVICE),
+        error,
+      );
+  }
+}
+
+/** True when any server in the list is a TURN relay. */
+function hasTurn(servers: readonly { urls: string | string[] }[]): boolean {
+  return servers.some((s) => (Array.isArray(s.urls) ? s.urls : [s.urls]).some((u) => /^turns?:/i.test(u)));
+}
+
+// -- connect ---------------------------------------------------------------------
 
 /**
  * Join the 2-player room for `code` and resolve once the remote peer arrives.
@@ -125,11 +287,18 @@ function toMatchmakingError(error: RoomError): MatchmakingError {
  * would never take a seat). `selfId`/`remoteId` still use `peerId`, the
  * per-connection handle that targeted sends resolve against.
  *
+ * Failures are told apart for the player: nobody came (`timeout`), the room
+ * is taken (`room-full`), the relays are unreachable (`relay-failed`), or the
+ * opponent was found but no network path opened (`peer-connect-failed`,
+ * after giving Trystero's redials {@link PEER_CONNECT_GRACE_MS} to succeed,
+ * or at the overall timeout once a peer was seen). Every
+ * `MatchmakingError.message` is a sentence fit to show the player as is.
+ *
  * @param code - Room code from `makeRoomCode()` (case/whitespace tolerant).
- * @param opts - Timeout, TURN servers, and RTC overrides.
+ * @param opts - Timeout, TURN/RTC overrides, the `./ice` URL, progress callback.
  * @returns A Transport speaking only to the single remote peer.
- * @throws {MatchmakingError} On timeout, a full room, relay failure, or an
- *   unreachable peer. Throws `Error` for programmer errors (empty code).
+ * @throws {MatchmakingError} On any of the failures above. Throws `Error`
+ *   for programmer errors (empty code, bad timeout).
  */
 export function connect(code: string, opts?: ConnectOptions): Promise<Transport> {
   const normalized = normalizeRoomCode(code);
@@ -144,6 +313,30 @@ export function connect(code: string, opts?: ConnectOptions): Promise<Transport>
 }
 
 async function connectInner(normalized: string, timeoutMs: number, opts?: ConnectOptions): Promise<Transport> {
+  let settled = false;
+  const progress = (phase: ConnectPhase): void => {
+    if (!settled) opts?.onProgress?.(phase);
+  };
+  const iceUrl = opts?.iceUrl === undefined ? "./ice" : opts.iceUrl;
+  let fetched: RTCIceServer[] = [];
+  if (iceUrl !== null) {
+    progress("preparing");
+    fetched = await fetchIceServers(iceUrl);
+  }
+  const iceServers = [...(opts?.rtcConfig?.iceServers ?? DEFAULT_ICE_SERVERS)];
+  // Trystero appends turnConfig to rtcConfig.iceServers when it builds each
+  // RTCPeerConnection, and reports `turnConfigured` from both.
+  const turnConfig: TurnServerConfig[] = [
+    ...fetched.map((s) => ({
+      urls: s.urls,
+      ...(s.username !== undefined ? { username: s.username } : {}),
+      ...(typeof s.credential === "string" ? { credential: s.credential } : {}),
+    })),
+    ...(opts?.turnConfig ?? []),
+  ];
+  const turnConfigured = hasTurn([...iceServers, ...turnConfig]);
+
+  progress("joining-relays");
   const room: Room = joinRoom(
     {
       appId: APP_ID,
@@ -153,8 +346,9 @@ async function connectInner(normalized: string, timeoutMs: number, opts?: Connec
       // Ephemeral per-tab identity: two tabs in one browser are two peers.
       // (See the doc comment on connect for why 'local' breaks that.)
       identity: "none",
-      ...(opts?.rtcConfig !== undefined ? { rtcConfig: opts.rtcConfig } : {}),
-      ...(opts?.turnConfig !== undefined ? { turnConfig: opts.turnConfig } : {}),
+      relayConfig: { redundancy: RELAY_REDUNDANCY },
+      rtcConfig: { ...opts?.rtcConfig, iceServers },
+      ...(turnConfig.length > 0 ? { turnConfig } : {}),
     },
     roomIdForCode(normalized),
   );
@@ -167,11 +361,14 @@ async function connectInner(normalized: string, timeoutMs: number, opts?: Connec
   // Executor form: Promise.withResolvers needs ES2024 lib, but this repo
   // pins ES2022, so the resolvers live in the executor closure instead.
   return new Promise<Transport>((resolve, reject) => {
-    let settled = false;
     const unsubs: Unsubscribe[] = [];
+    /** Set once Trystero names a peer in this room: a timeout then means "no path", not "nobody came". */
+    let sawPeer = false;
+    let peerTimer: ReturnType<typeof setTimeout> | null = null;
     const release = (): void => {
       settled = true;
       clearTimeout(timer);
+      if (peerTimer !== null) clearTimeout(peerTimer);
       for (const unsub of unsubs) {
         unsub();
       }
@@ -187,12 +384,42 @@ async function connectInner(normalized: string, timeoutMs: number, opts?: Connec
       void room.leave();
       reject(error);
     };
+    const pair = (selfPeerId: string, remotePeerId: string): void => {
+      if (settled) return;
+      release();
+      resolve(
+        createTrysteroTransport(room, selfPeerId, remotePeerId, {
+          early,
+          ...(opts?.reconnectGraceMs !== undefined ? { reconnectGraceMs: opts.reconnectGraceMs } : {}),
+        }),
+      );
+    };
     const timer = setTimeout(() => {
-      fail(new MatchmakingError("timeout", `no opponent joined within ${timeoutMs}ms`));
+      fail(
+        sawPeer
+          ? noPathError(turnConfigured)
+          : new MatchmakingError(
+              "timeout",
+              `Nobody joined room ${normalized} within ${Math.round(timeoutMs / 1000)} seconds. ` +
+                "Check that you both typed the same code, then try again.",
+            ),
+      );
     }, timeoutMs);
     unsubs.push(
       room.onError((error) => {
-        fail(toMatchmakingError(error));
+        if (error.code === "peer-connect-failed" || error.code === "handshake-failed" || error.code === "peer-error") {
+          // Someone is here but the path to them failed. Trystero redials on
+          // its own, so give that a while before calling the match off.
+          sawPeer = true;
+          progress("connecting-to-opponent");
+          if (peerTimer === null) {
+            peerTimer = setTimeout(() => {
+              fail(toMatchmakingError(error, turnConfigured));
+            }, PEER_CONNECT_GRACE_MS);
+          }
+          return;
+        }
+        fail(toMatchmakingError(error, turnConfigured));
       }),
     );
 
@@ -207,10 +434,10 @@ async function connectInner(normalized: string, timeoutMs: number, opts?: Connec
         // via onPeerJoin. Either way exactly one remote peer pairs.
         const present = Object.keys(room.getPeers()).find((id) => id !== selfPeerId);
         if (present !== undefined) {
-          release();
-          resolve(createTrysteroTransport(room, selfPeerId, present, { early }));
+          pair(selfPeerId, present);
           return;
         }
+        if (!sawPeer) progress("waiting-for-opponent");
         unsubs.push(
           room.onPeerJoin((context) => {
             if (settled || context.peerId === selfPeerId) {
@@ -219,15 +446,19 @@ async function connectInner(normalized: string, timeoutMs: number, opts?: Connec
             // A second distinct joiner cannot happen under maxUsers: 2
             // (Trystero refuses it with 'room-full'); the first peer wins and
             // any later arrival is ignored, never re-paired.
-            release();
-            resolve(createTrysteroTransport(room, selfPeerId, context.peerId, { early }));
+            pair(selfPeerId, context.peerId);
           }),
         );
       } catch (error) {
         fail(
           error instanceof MatchmakingError
             ? error
-            : new MatchmakingError("relay-failed", "could not reach the relay network", error),
+            : new MatchmakingError(
+                "relay-failed",
+                "Could not reach any of the matchmaking relays. Check your internet connection; some networks " +
+                  "block them, so another network may work.",
+                error,
+              ),
         );
       }
     })();

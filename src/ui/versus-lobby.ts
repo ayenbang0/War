@@ -19,13 +19,21 @@ import {
 } from "../content/versus.ts";
 import {
   connect,
+  describeConnectPhase,
   makeRoomCode,
   normalizeRoomCode,
   MatchmakingError,
 } from "../net/matchmaking.ts";
 import { isHost, type Transport } from "../net/transport.ts";
-import { relayOptions } from "../net/relay.ts";
-import { sendReady, sendSetup, waitForReady, waitForSetup } from "../net/session.ts";
+import {
+  answerPings,
+  inputDelayForRtt,
+  measureRtt,
+  sendReady,
+  sendSetup,
+  waitForReady,
+  waitForSetup,
+} from "../net/session.ts";
 
 export type LobbyMatch = {
   readonly transport: Transport;
@@ -34,7 +42,7 @@ export type LobbyMatch = {
 
 type Phase =
   | { readonly kind: "entry"; readonly error?: string }
-  | { readonly kind: "connecting"; readonly code: string }
+  | { readonly kind: "connecting"; readonly code: string; readonly status?: string }
   | { readonly kind: "pick"; readonly code: string; readonly transport: Transport }
   | { readonly kind: "waiting-ready"; readonly code: string; readonly transport: Transport; readonly setup: VersusSetup }
   | { readonly kind: "guest-offer"; readonly code: string; readonly transport: Transport; readonly setup: VersusSetup };
@@ -46,6 +54,8 @@ type Phase =
  */
 export function versusLobby(root: HTMLElement, onMatch: (match: LobbyMatch) => void): () => void {
   let phase: Phase = { kind: "entry" };
+  /** Round trip to the guest, once the host has measured it. */
+  const measuredRtt = new WeakMap<Transport, number | null>();
   let dead = false;
   let attempt = 0;
   /** Set once the open transport belongs to the battle: dispose must then leave it open. */
@@ -67,7 +77,7 @@ export function versusLobby(root: HTMLElement, onMatch: (match: LobbyMatch) => v
     title.textContent = "War — versus";
     wrap.append(title);
     if (phase.kind === "entry") entryScreen(wrap, phase.error);
-    else if (phase.kind === "connecting") connectingScreen(wrap, phase.code);
+    else if (phase.kind === "connecting") connectingScreen(wrap, phase.code, phase.status);
     else if (phase.kind === "pick") hostScreen(wrap, phase.code, phase.transport);
     else if (phase.kind === "waiting-ready") waitingScreen(wrap, phase.code, phase.setup);
     else guestScreen(wrap, phase.code, phase.transport, phase.setup);
@@ -91,7 +101,11 @@ export function versusLobby(root: HTMLElement, onMatch: (match: LobbyMatch) => v
     rememberRoom(code);
     let transport: Transport;
     try {
-      transport = await connect(code, await relayOptions());
+      transport = await connect(code, {
+        onProgress: (p) => {
+          if (!dead && myAttempt === attempt) setPhase({ kind: "connecting", code, status: describeConnectPhase(p) });
+        },
+      });
     } catch (err) {
       if (dead || myAttempt !== attempt) return;
       setPhase({ kind: "entry", error: describeConnectError(err) });
@@ -105,12 +119,25 @@ export function versusLobby(root: HTMLElement, onMatch: (match: LobbyMatch) => v
       if (!dead && settledTransport(transport)) setPhase({ kind: "entry", error: "The other player left." });
     });
     if (isHost(transport)) {
+      answerPings(transport);
+      // Time the link while the host picks the ground; the input delay the
+      // match runs at comes from it (unknown -> the default).
+      measureRtt(transport).then(
+        (rtt) => {
+          measuredRtt.set(transport, rtt);
+        },
+        () => {},
+      );
       setPhase({ kind: "pick", code, transport });
     } else {
-      // The guest learns the match from the host's setup message.
+      // The guest learns the match from the host's setup message. The setup
+      // listener subscribes first: the transport hands anything that arrived
+      // before pairing to its first subscriber only.
+      const setupArrived = waitForSetup(transport);
+      answerPings(transport);
       let raw: unknown;
       try {
-        raw = await waitForSetup(transport);
+        raw = await setupArrived;
       } catch {
         if (!dead && myAttempt === attempt) setPhase({ kind: "entry", error: "Lost the host before the match arrived." });
         return;
@@ -184,10 +211,10 @@ export function versusLobby(root: HTMLElement, onMatch: (match: LobbyMatch) => v
     }
   };
 
-  const connectingScreen = (wrap: HTMLElement, code: string): void => {
+  const connectingScreen = (wrap: HTMLElement, code: string, status: string | undefined): void => {
     const p = document.createElement("p");
     p.className = "versus-help";
-    p.textContent = "Room " + code + " — waiting for your opponent…";
+    p.textContent = "Room " + code + " — " + (status ?? "waiting for your opponent…");
     const cancel = document.createElement("button");
     cancel.type = "button";
     cancel.textContent = "Cancel";
@@ -223,6 +250,7 @@ export function versusLobby(root: HTMLElement, onMatch: (match: LobbyMatch) => v
         modeId: modeSel.value,
         seed: (crypto.getRandomValues(new Uint32Array(1))[0] as number) >>> 0,
         budget: Number(budgetSel.value),
+        inputDelay: inputDelayForRtt(measuredRtt.get(transport) ?? null),
       };
       let valid: VersusSetup;
       try {
@@ -329,11 +357,9 @@ function describeSetup(setup: VersusSetup): string {
 }
 
 function describeConnectError(err: unknown): string {
-  if (err instanceof MatchmakingError) {
-    if (err.reason === "room-full") return "That room already has two players.";
-    if (err.reason === "timeout") return "Nobody joined that room in time. Check the code and try again.";
-    return "Could not connect (" + err.reason + "). Try again.";
-  }
+  // MatchmakingError messages are written for players (and tell "nobody
+  // came" apart from "found them, but the networks would not connect").
+  if (err instanceof MatchmakingError) return err.message;
   return "Could not connect. Try again.";
 }
 

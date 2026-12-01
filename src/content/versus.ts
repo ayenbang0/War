@@ -41,15 +41,27 @@ export const VERSUS_BUDGET_MIN = 60;
 export const VERSUS_BUDGET_MAX = 300;
 
 /**
+ * Lockstep input delay, in ticks, both peers run the match with. The host
+ * picks it from the measured round trip (net/session.ts inputDelayForRtt);
+ * a setup without one plays at the default.
+ */
+export const VERSUS_INPUT_DELAY_DEFAULT = 3;
+export const VERSUS_INPUT_DELAY_MIN = 3;
+export const VERSUS_INPUT_DELAY_MAX = 10;
+
+/**
  * The match, as agreed in the lobby and carried in the transport `setup`
- * message. Serialisable JSON: map and mode ids, the host's seed, the budget.
- * Armies are derived from the budget, identically on both peers.
+ * message. Serialisable JSON: map and mode ids, the host's seed, the budget,
+ * and the input delay. Armies are derived from the budget, identically on
+ * both peers. `inputDelay` is optional on the wire; validateVersusSetup
+ * always fills it in.
  */
 export type VersusSetup = {
   readonly mapId: string;
   readonly modeId: string;
   readonly seed: number;
   readonly budget: number;
+  readonly inputDelay?: number;
 };
 
 /** True for a value that names a versus map / mode. */
@@ -64,8 +76,8 @@ export function isVersusModeId(id: unknown): id is VersusModeId {
 /**
  * Check a lobby payload before building a world from it. Throws on anything
  * that is not a well-formed setup -- an unknown map or mode, a non-integer
- * seed, a budget outside the purse -- so a garbage (or hostile) setup can
- * never fork the two peers' worlds.
+ * seed, a budget outside the purse, an input delay out of range -- so a
+ * garbage (or hostile) setup can never fork the two peers' worlds.
  */
 export function validateVersusSetup(raw: unknown): VersusSetup {
   if (typeof raw !== "object" || raw === null) throw new Error("versus: setup is not an object");
@@ -81,7 +93,25 @@ export function validateVersusSetup(raw: unknown): VersusSetup {
   ) {
     throw new Error("versus: budget must be an integer " + VERSUS_BUDGET_MIN + ".." + VERSUS_BUDGET_MAX);
   }
-  return { mapId: v.mapId, modeId: v.modeId, seed: v.seed as number, budget: v.budget as number };
+  // Both peers must run the same delay or the barrier never lines up; an
+  // absurd one would make every order take seconds to land.
+  const inputDelay = v.inputDelay === undefined ? VERSUS_INPUT_DELAY_DEFAULT : v.inputDelay;
+  if (
+    !Number.isInteger(inputDelay) || (inputDelay as number) < VERSUS_INPUT_DELAY_MIN ||
+    (inputDelay as number) > VERSUS_INPUT_DELAY_MAX
+  ) {
+    throw new Error(
+      "versus: inputDelay must be an integer " + VERSUS_INPUT_DELAY_MIN + ".." + VERSUS_INPUT_DELAY_MAX +
+        ", got " + String(inputDelay),
+    );
+  }
+  return {
+    mapId: v.mapId,
+    modeId: v.modeId,
+    seed: v.seed as number,
+    budget: v.budget as number,
+    inputDelay: inputDelay as number,
+  };
 }
 
 /** A control point on the centre line: equally far for both sides to reach. */
