@@ -99,7 +99,7 @@ type Baked = { canvas: HTMLCanvasElement | OffscreenCanvas; ox: number; oy: numb
 const SCALES = [0.3, 0.45, 0.7, 1.0, 1.5, 2.2];
 const MAX_CHUNKS = 64;
 
-function newCanvas(w: number, h: number): { canvas: HTMLCanvasElement | OffscreenCanvas; ctx: CanvasRenderingContext2D } {
+export function newCanvas(w: number, h: number): { canvas: HTMLCanvasElement | OffscreenCanvas; ctx: CanvasRenderingContext2D } {
   if (typeof OffscreenCanvas !== "undefined") {
     const canvas = new OffscreenCanvas(w, h);
     return { canvas, ctx: canvas.getContext("2d") as unknown as CanvasRenderingContext2D };

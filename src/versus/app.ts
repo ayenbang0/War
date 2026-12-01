@@ -83,7 +83,9 @@ export function startVersusApp(env: VersusAppEnv, deps: VersusAppDeps = DEFAULT_
   if (!(canvas instanceof HTMLCanvasElement) || !hud || !abilityRoot || !home) {
     throw new Error("versus: page is missing its stage, hud, abilities or home");
   }
-  const ctx = canvas.getContext("2d");
+  // The sky fills every pixel each frame, so the canvas can be opaque; that
+  // lets the browser skip alpha compositing of the whole battlefield.
+  const ctx = canvas.getContext("2d", { alpha: false });
   if (!ctx) throw new Error("versus: no 2d context");
   const battleEnv: VersusEnv = { win, canvas, ctx, hud, abilityRoot };
   home.classList.add("versus-home");

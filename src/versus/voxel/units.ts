@@ -49,11 +49,24 @@ type Body = {
   oz?: number;
   /** Seated: no legs. */
   seated?: boolean;
+  /** Where the right and left hands go (the grip on the weapon); idle at the sides if omitted. */
+  r?: Hand;
+  l?: Hand;
 };
 
+/** A hand's place: forward of the shoulder, up from the shoulder's top, and inward from the flank. */
+type Hand = readonly [forward: number, up: number, inward?: number];
+
+type Cell = readonly [x: number, y: number, z: number];
+
+/** Fists of each built man, painted over the weapon last so the weapon passes through a closed hand. */
+const fistsOf = new WeakMap<VoxelModel, Cell[]>();
+
 /**
- * A man facing +x at (CX, CY). Returns the hand positions so the weapon can
- * be put in them: right hand (y high), left hand (y low).
+ * A man facing +x at (CX, CY). Each arm runs from its shoulder to the hand
+ * place the caller names (`r`, `l`), so a weapon built through the returned
+ * hand position is actually held. Returns the hand positions: right hand
+ * (y high), left hand (y low).
  */
 function man(m: VoxelModel, pose: Pose, b: Body): { rx: number; ry: number; rz: number; lx: number; ly: number; lz: number; top: number } {
   const ox = b.ox ?? 0;
@@ -79,18 +92,16 @@ function man(m: VoxelModel, pose: Pose, b: Body): { rx: number; ry: number; rz: 
   // Torso, belt.
   m.box(x0, CY - 2, base, x0 + 1, CY + 2, base + 3 + t, torso);
   m.box(x0, CY - 2, base, x0 + 1, CY + 2, base, b.robe !== undefined ? GOLD : LEATHER);
-  // Arms hang at the sides; the strike pose swings the right arm forward.
+  // Each arm runs shoulder to hand; the hand is a fist painted last.
   const armTop = base + 3 + t;
   const strike = pose === "strike";
-  m.box(x0, CY - 3, armTop - 2, x0 + (strike ? 1 : 0), CY - 3, armTop, torso);
-  m.dot(x0 + (strike ? 1 : 0), CY - 3, armTop - 3, SKIN);
-  if (strike) {
-    m.box(x0 + 1, CY + 3, armTop - 1, x0 + 3, CY + 3, armTop - 1, torso);
-    m.dot(x0 + 4, CY + 3, armTop - 1, SKIN);
-  } else {
-    m.box(x0, CY + 3, armTop - 2, x0, CY + 3, armTop, torso);
-    m.dot(x0, CY + 3, armTop - 3, SKIN);
-  }
+  const r: Hand = b.r ?? (strike ? [4, -1] : [0, -3]);
+  const l: Hand = b.l ?? (strike ? [1, -3] : [0, -3]);
+  const ryy = CY + 3 - (r[2] ?? 0);
+  const lyy = CY - 3 + (l[2] ?? 0);
+  m.line(x0, CY + 3, armTop, x0 + r[0], ryy, armTop + r[1], torso);
+  m.line(x0, CY - 3, armTop, x0 + l[0], lyy, armTop + l[1], torso);
+  fistsOf.set(m, [[x0 + r[0], ryy, armTop + r[1]], [x0 + l[0], lyy, armTop + l[1]]]);
   // Head.
   const hz = armTop + 1;
   m.box(x0, CY - 1, hz, x0 + 1, CY + 1, hz + 2, SKIN);
@@ -120,11 +131,7 @@ function man(m: VoxelModel, pose: Pose, b: Body): { rx: number; ry: number; rz: 
     default:
       m.box(x0 - 1, CY - 1, hz + 2, x0, CY + 1, hz + 3, HAIR);
   }
-  return {
-    rx: x0 + (strike ? 4 : 0), ry: CY + 3, rz: armTop - (strike ? 1 : 3),
-    lx: x0 + (strike ? 1 : 0), ly: CY - 3, lz: armTop - 3,
-    top: hz + 3,
-  };
+  return { rx: x0 + r[0], ry: ryy, rz: armTop + r[1], lx: x0 + l[0], ly: lyy, lz: armTop + l[1], top: hz + 3 };
 }
 
 /** A horse facing +x under a rider; returns the saddle height. */
@@ -166,68 +173,75 @@ function hound(m: VoxelModel, pose: Pose, dx: number, dy: number): void {
   m.box(x0 + 1, y0, 4, x0 + 2, y0 + 1, 4, TEAM); // collar cloth
 }
 
-function build(id: UnitTypeId, pose: Pose): VoxelModel {
+function buildModel(id: UnitTypeId, pose: Pose): VoxelModel {
   const strike = pose === "strike";
   switch (id) {
     case "line": {
       const m = new VoxelModel(MAN.sx, MAN.sy, MAN.sz);
-      const h = man(m, pose, { head: "helmet" });
-      // Round shield on the left arm.
-      m.box(h.lx + 2, CY - 4, 4, h.lx + 2, CY - 2, 8, TEAM).dot(h.lx + 3, CY - 3, 6, STEEL);
-      // Spear: upright, or levelled forward to strike.
-      if (strike) m.line(h.rx - 3, h.ry, h.rz, h.rx + 6, h.ry, h.rz + 1, WOOD).dot(h.rx + 7, h.ry, h.rz + 1, STEEL);
-      else m.line(h.rx + 1, h.ry, 1, h.rx + 1, h.ry, 15, WOOD).dot(h.rx + 1, h.ry, 16, STEEL);
+      const h = man(m, pose, { head: "helmet", r: strike ? [4, -1] : [2, -2], l: [2, -2] });
+      // Round shield strapped to the left forearm.
+      m.box(h.lx + 1, CY - 4, 4, h.lx + 1, CY - 2, 8, TEAM).dot(h.lx + 2, CY - 3, 6, STEEL);
+      // Spear: upright in the fist, or levelled forward to strike.
+      if (strike) m.line(h.rx - 4, h.ry, h.rz, h.rx + 5, h.ry, h.rz, WOOD).dot(h.rx + 6, h.ry, h.rz, STEEL);
+      else m.line(h.rx, h.ry, 0, h.rx, h.ry, 15, WOOD).dot(h.rx, h.ry, 16, STEEL);
       return m;
     }
     case "skirmisher": {
       const m = new VoxelModel(MAN.sx, MAN.sy, MAN.sz);
-      const h = man(m, pose, { head: "bare", legs: LEATHER });
+      const h = man(m, pose, { head: "bare", legs: LEATHER, r: strike ? [4, 0] : [2, -2] });
       m.line(CX - 1, CY - 1, 6, CX - 1, CY + 2, 11, WOOD); // javelins on the back
       m.line(CX - 1, CY, 6, CX - 1, CY + 3, 11, WOOD);
-      if (strike) m.line(h.rx - 2, h.ry, h.rz + 2, h.rx + 3, h.ry, h.rz + 3, WOOD).dot(h.rx + 4, h.ry, h.rz + 3, STEEL);
-      else m.line(h.rx + 1, h.ry, 3, h.rx + 1, h.ry, 10, WOOD).dot(h.rx + 1, h.ry, 11, STEEL);
+      if (strike) m.line(h.rx - 3, h.ry, h.rz - 1, h.rx + 3, h.ry, h.rz + 1, WOOD).dot(h.rx + 4, h.ry, h.rz + 1, STEEL);
+      else m.line(h.rx - 3, h.ry, h.rz - 3, h.rx + 4, h.ry, h.rz + 4, WOOD).dot(h.rx + 5, h.ry, h.rz + 5, STEEL);
       return m;
     }
     case "archer": {
       const m = new VoxelModel(MAN.sx, MAN.sy, MAN.sz);
-      const h = man(m, pose, { head: "hood", legs: LEATHER });
+      const h = man(m, pose, { head: "hood", legs: LEATHER, l: strike ? [4, 0] : [2, -1], r: strike ? [2, 0, 2] : [0, -3] });
       m.box(CX - 1, CY + 1, 6, CX - 1, CY + 2, 10, LEATHER).dot(CX - 1, CY + 1, 11, CLOTH); // quiver
       // Bow in the left hand, held out in front when drawing.
-      const bx = h.lx + (strike ? 4 : 1);
-      m.line(bx, CY - 3, 3, bx + 1, CY - 3, 6, WOOD).line(bx + 1, CY - 3, 6, bx, CY - 3, 10, WOOD);
-      m.line(bx - (strike ? 2 : 0), CY - 3, 6, bx - (strike ? 2 : 0), CY - 3, 6, ROPE);
+      const bx = h.lx - 1;
+      const gz = h.lz;
+      const sx = strike ? bx - 2 : bx;
+      m.line(bx, h.ly, gz - 3, sx, h.ly, gz, ROPE).line(sx, h.ly, gz, bx, h.ly, gz + 4, ROPE);
+      m.line(bx, h.ly, gz - 3, bx + 1, h.ly, gz, WOOD).line(bx + 1, h.ly, gz, bx, h.ly, gz + 4, WOOD);
       return m;
     }
     case "crossbow": {
       const m = new VoxelModel(MAN.sx, MAN.sy, MAN.sz);
-      const h = man(m, pose, { head: "helmet", headColour: STEEL_DARK });
+      // Both hands on the stock, which runs down the middle in front of the chest.
+      const h = man(m, pose, {
+        head: "helmet", headColour: STEEL_DARK,
+        r: strike ? [2, 0, 2] : [2, -1, 2], l: strike ? [4, 0, 2] : [4, -1, 2],
+      });
       m.box(CX - 2, CY - 2, 5, CX - 2, CY + 2, 11, TEAM).box(CX - 2, CY, 12, CX - 2, CY, 12, TEAM_DARK); // pavise slung
-      const z = strike ? 9 : 7;
-      m.box(h.lx + 1, CY - 2, z, h.lx + 5, CY - 2, z, WOOD).box(h.lx + 4, CY - 4, z, h.lx + 4, CY, z, STEEL);
+      const z = h.rz;
+      m.box(h.rx, CY, z, h.rx + 5, CY, z, WOOD).box(h.rx + 5, CY - 2, z, h.rx + 5, CY + 2, z, STEEL);
       return m;
     }
     case "pike": {
       const m = new VoxelModel(MAN.sx, MAN.sy, MAN.sz);
-      const h = man(m, pose, { head: "cap", headColour: STEEL });
+      // Both hands on the shaft, which runs down the middle of the man.
+      const h = man(m, pose, { head: "cap", headColour: STEEL, r: strike ? [2, -1, 2] : [2, -2, 2], l: strike ? [5, -1, 4] : [5, 0, 4] });
       // A pike levelled forward over the front rank, or sloped.
-      if (strike) m.line(h.rx - 6, h.ry, h.rz, h.rx + 9, h.ry, h.rz + 1, WOOD).dot(h.rx + 10, h.ry, h.rz + 1, STEEL);
-      else m.line(h.rx - 4, h.ry, 3, h.rx + 5, h.ry, 16, WOOD).dot(h.rx + 6, h.ry, 17, STEEL);
+      if (strike) m.line(h.rx - 5, h.ry, h.rz, h.rx + 6, h.ry, h.rz, WOOD).dot(h.rx + 7, h.ry, h.rz, STEEL);
+      else m.line(h.rx - 3, h.ry, h.rz - 2, h.rx + 6, h.ry, h.rz + 4, WOOD).dot(h.rx + 7, h.ry, h.rz + 5, STEEL);
       return m;
     }
     case "guard": {
       const m = new VoxelModel(MAN.sx, MAN.sy, MAN.sz);
-      const h = man(m, pose, { head: "helmet", torso: STEEL, legs: STEEL_DARK, headColour: STEEL_DARK });
+      const h = man(m, pose, { head: "helmet", torso: STEEL, legs: STEEL_DARK, headColour: STEEL_DARK, r: strike ? [4, -1] : [2, -2], l: [2, -2] });
       m.box(CX + 2, CY - 1, 5, CX + 2, CY + 1, 8, TEAM); // tabard
-      m.box(h.lx + 2, CY - 4, 2, h.lx + 2, CY - 2, 10, TEAM).box(h.lx + 2, CY - 3, 5, h.lx + 2, CY - 3, 7, GOLD); // tower shield
+      m.box(h.lx + 1, CY - 4, 2, h.lx + 1, CY - 2, 10, TEAM).box(h.lx + 2, CY - 3, 5, h.lx + 2, CY - 3, 7, GOLD); // tower shield
       // Halberd.
-      if (strike) m.line(h.rx - 2, h.ry, h.rz + 4, h.rx + 4, h.ry, h.rz - 1, WOOD).box(h.rx + 4, h.ry, h.rz - 2, h.rx + 5, h.ry, h.rz, STEEL);
-      else m.line(h.rx + 1, h.ry, 1, h.rx + 1, h.ry, 15, WOOD).box(h.rx + 2, h.ry, 13, h.rx + 2, h.ry, 15, STEEL).dot(h.rx + 1, h.ry, 16, STEEL);
+      if (strike) m.line(h.rx - 3, h.ry, h.rz + 3, h.rx + 3, h.ry, h.rz - 3, WOOD).box(h.rx + 3, h.ry, h.rz - 4, h.rx + 4, h.ry, h.rz - 2, STEEL);
+      else m.line(h.rx, h.ry, 0, h.rx, h.ry, 15, WOOD).box(h.rx + 1, h.ry, 12, h.rx + 1, h.ry, 14, STEEL).dot(h.rx, h.ry, 16, STEEL);
       return m;
     }
     case "mage": {
       const m = new VoxelModel(MAN.sx, MAN.sy, MAN.sz);
-      const h = man(m, pose, { head: "hat", robe: TEAM, torso: TEAM });
-      const sx = h.rx + (strike ? 0 : 1);
+      const h = man(m, pose, { head: "hat", robe: TEAM, torso: TEAM, r: strike ? [3, -1] : [2, -2] });
+      const sx = h.rx;
       m.line(sx, h.ry, 1, sx, h.ry, 14, WOOD_DARK);
       m.box(sx, h.ry, 15, sx, h.ry, 15, GLOW).dot(sx, h.ry, 15, GLOW, true).dot(sx + (strike ? 1 : 0), h.ry, 16, GLOW, true);
       return m;
@@ -241,16 +255,16 @@ function build(id: UnitTypeId, pose: Pose): VoxelModel {
     }
     case "builder": {
       const m = new VoxelModel(MAN.sx, MAN.sy, MAN.sz);
-      const h = man(m, pose, { head: "cap", torso: TEAM, legs: LEATHER });
+      const h = man(m, pose, { head: "cap", torso: TEAM, legs: LEATHER, r: strike ? [4, -1] : [2, -1] });
       m.box(CX + 2, CY - 1, 4, CX + 2, CY + 1, 7, LEATHER); // apron
       // Pick on the shoulder, or swung.
-      if (strike) m.line(h.rx - 2, h.ry, h.rz + 5, h.rx + 3, h.ry, h.rz, WOOD).box(h.rx + 3, h.ry, h.rz - 1, h.rx + 4, h.ry, h.rz + 1, STEEL_DARK);
-      else m.line(CX - 2, h.ry, 8, CX + 3, h.ry, 13, WOOD).box(CX + 3, h.ry, 12, CX + 4, h.ry, 14, STEEL_DARK);
+      if (strike) m.line(h.rx - 2, h.ry, h.rz + 2, h.rx + 3, h.ry, h.rz - 3, WOOD).box(h.rx + 3, h.ry, h.rz - 4, h.rx + 4, h.ry, h.rz - 2, STEEL_DARK);
+      else m.line(h.rx - 2, h.ry, h.rz - 2, h.rx + 3, h.ry, h.rz + 3, WOOD).box(h.rx + 3, h.ry, h.rz + 2, h.rx + 4, h.ry, h.rz + 4, STEEL_DARK);
       return m;
     }
     case "slinger": {
       const m = new VoxelModel(MAN.sx, MAN.sy, MAN.sz);
-      const h = man(m, pose, { head: "bare", legs: CLOTH });
+      const h = man(m, pose, { head: "bare", legs: CLOTH, r: strike ? [2, 1] : [1, -3] });
       m.box(CX - 1, CY - 2, 6, CX - 1, CY - 1, 7, LEATHER); // stone bag
       if (strike) m.line(h.rx, h.ry, h.rz, h.rx - 2, h.ry, h.rz + 5, ROPE).dot(h.rx - 2, h.ry, h.rz + 6, "#8d8d8d");
       else m.line(h.rx, h.ry, h.rz, h.rx, h.ry, h.rz - 2, ROPE).dot(h.rx, h.ry, h.rz - 3, "#8d8d8d");
@@ -258,18 +272,18 @@ function build(id: UnitTypeId, pose: Pose): VoxelModel {
     }
     case "champion": {
       const m = new VoxelModel(MAN.sx, MAN.sy, MAN.sz + 2);
-      const h = man(m, pose, { head: "crown", torso: STEEL, legs: TEAM_DARK, tall: 2 });
+      const h = man(m, pose, { head: "crown", torso: STEEL, legs: TEAM_DARK, tall: 2, r: strike ? [4, -1] : [2, -2] });
       m.box(CX + 2, CY - 1, 6, CX + 2, CY + 1, 10, TEAM).box(CX + 2, CY, 6, CX + 2, CY, 10, GOLD);
       m.box(CX - 1, CY - 2, 6, CX - 1, CY + 2, 12, TEAM_DARK); // cape
       // Greatsword over the shoulder, or brought down.
-      if (strike) m.line(h.rx, h.ry, h.rz, h.rx + 8, h.ry, h.rz - 2, STEEL).box(h.rx - 1, h.ry - 1, h.rz, h.rx - 1, h.ry + 1, h.rz, GOLD);
+      if (strike) m.line(h.rx, h.ry, h.rz, h.rx + 6, h.ry, h.rz - 2, STEEL).box(h.rx - 1, h.ry - 1, h.rz, h.rx - 1, h.ry + 1, h.rz, GOLD);
       else m.line(h.rx, h.ry, h.rz, h.rx - 5, h.ry, h.rz + 8, STEEL).box(h.rx, h.ry - 1, h.rz + 1, h.rx, h.ry + 1, h.rz + 1, GOLD);
       return m;
     }
     case "banner": {
       const m = new VoxelModel(MAN.sx, MAN.sy, MAN.sz + 2);
-      const h = man(m, pose, { head: "helmet" });
-      const px = h.rx + 1;
+      const h = man(m, pose, { head: "helmet", r: [2, -2] });
+      const px = h.rx;
       m.line(px, h.ry, 1, px, h.ry, 18, WOOD).dot(px, h.ry, 19, GOLD);
       // The colours: a flag streaming back from the pole, rippling as he walks.
       const ripple = pose === "stepA" ? 1 : 0;
@@ -282,19 +296,19 @@ function build(id: UnitTypeId, pose: Pose): VoxelModel {
     }
     case "drummer": {
       const m = new VoxelModel(MAN.sx, MAN.sy, MAN.sz);
-      const h = man(m, pose, { head: "cap", headColour: TEAM_DARK });
+      const h = man(m, pose, { head: "cap", headColour: TEAM_DARK, r: [3, 0, 2], l: [3, 0, 2] });
       m.box(CX + 2, CY - 1, 4, CX + 3, CY + 1, 6, CLOTH).box(CX + 2, CY - 1, 4, CX + 3, CY + 1, 4, TEAM).box(CX + 2, CY - 1, 6, CX + 3, CY + 1, 6, TEAM);
+      // Sticks held over the drum head, one up while the other is down.
       const up = pose === "stepA" || strike ? 2 : 0;
-      m.line(CX + 1, CY - 2, 7 + up, CX + 3, CY - 1, 7, WOOD).line(CX + 1, CY + 2, 9 - up, CX + 3, CY + 1, 7, WOOD);
-      void h;
+      m.line(h.rx, h.ry, h.rz, h.rx + 1, h.ry, h.rz + up, WOOD).line(h.lx, h.ly, h.lz, h.lx + 1, h.ly, h.lz + 2 - up, WOOD);
       return m;
     }
     case "oathsworn": {
       const m = new VoxelModel(MAN.sx, MAN.sy, MAN.sz);
-      const h = man(m, pose, { head: "helmet", torso: STEEL_DARK, legs: TEAM_DARK, headColour: STEEL_DARK });
+      const h = man(m, pose, { head: "helmet", torso: STEEL_DARK, legs: TEAM_DARK, headColour: STEEL_DARK, r: strike ? [4, -1] : [2, -2] });
       m.box(CX - 1, CY - 2, 5, CX - 1, CY + 2, 10, TEAM); // cloak
       m.box(CX + 2, CY - 1, 7, CX + 2, CY + 1, 7, GOLD); // the oath-chain
-      if (strike) m.line(h.rx - 2, h.ry, h.rz + 5, h.rx + 4, h.ry, h.rz - 1, WOOD).box(h.rx + 4, h.ry, h.rz - 3, h.rx + 5, h.ry, h.rz, STEEL);
+      if (strike) m.line(h.rx - 3, h.ry, h.rz + 3, h.rx + 3, h.ry, h.rz - 3, WOOD).box(h.rx + 3, h.ry, h.rz - 4, h.rx + 4, h.ry, h.rz - 2, STEEL);
       else m.line(h.rx, h.ry, 2, h.rx, h.ry, 13, WOOD).box(h.rx + 1, h.ry, 11, h.rx + 2, h.ry, 14, STEEL);
       return m;
     }
@@ -312,19 +326,21 @@ function build(id: UnitTypeId, pose: Pose): VoxelModel {
         seated: true,
         oz: saddle,
         ox: 0,
+        r: id === "lancer" ? (strike ? [3, -1] : [2, -2]) : id === "horse" ? (strike ? [4, -1] : [2, -2]) : [3, -1],
       });
       // Legs astride.
       m.box(CX, CY - 2, saddle - 2, CX + 1, CY - 2, saddle, TEAM_DARK).box(CX, CY + 2, saddle - 2, CX + 1, CY + 2, saddle, TEAM_DARK);
       if (id === "lancer") {
-        const z = strike ? rider.rz : rider.rz + 1;
-        m.line(rider.rx - 4, rider.ry, z + (strike ? 0 : 4), rider.rx + 8, rider.ry, z + (strike ? 0 : 7), WOOD).dot(rider.rx + 9, rider.ry, z + (strike ? 0 : 7), STEEL);
-        m.box(rider.rx + 1, rider.ry - 1, z + 3, rider.rx + 1, rider.ry, z + 4, TEAM); // pennon
+        const { rx, ry, rz } = rider;
+        if (strike) m.line(rx - 4, ry, rz, rx + 6, ry, rz, WOOD).dot(rx + 7, ry, rz, STEEL);
+        else m.line(rx - 4, ry, rz - 2, rx + 6, ry, rz + 3, WOOD).dot(rx + 7, ry, rz + 3, STEEL);
+        m.box(rx + 4, ry - 1, rz + (strike ? 1 : 3), rx + 4, ry, rz + (strike ? 2 : 4), TEAM); // pennon
       } else if (id === "horse") {
-        if (strike) m.line(rider.rx, rider.ry, rider.rz + 1, rider.rx + 4, rider.ry, rider.rz + 2, STEEL);
-        else m.line(rider.rx, rider.ry, rider.rz, rider.rx, rider.ry, rider.rz + 5, STEEL);
+        if (strike) m.line(rider.rx - 1, rider.ry, rider.rz, rider.rx + 5, rider.ry, rider.rz + 1, STEEL);
+        else m.line(rider.rx, rider.ry, rider.rz - 1, rider.rx, rider.ry, rider.rz + 5, STEEL);
       } else {
         m.box(CX - 1, CY - 2, saddle + 2, CX - 1, CY + 2, saddle + 6, "#5b6b3a"); // cloak
-        m.line(rider.rx, rider.ry, rider.rz + 2, rider.rx + 2, rider.ry, rider.rz + 3, "#c0a060"); // spyglass
+        m.line(rider.rx - 1, rider.ry, rider.rz, rider.rx + 3, rider.ry, rider.rz, "#c0a060"); // spyglass
       }
       return m;
     }
@@ -369,6 +385,13 @@ function build(id: UnitTypeId, pose: Pose): VoxelModel {
       return m;
     }
   }
+}
+
+/** A model with its fists painted last, so every weapon passes through a closed hand. */
+function build(id: UnitTypeId, pose: Pose): VoxelModel {
+  const m = buildModel(id, pose);
+  for (const [x, y, z] of fistsOf.get(m) ?? []) m.dot(x, y, z, SKIN);
+  return m;
 }
 
 const cache = new Map<string, VoxelModel>();

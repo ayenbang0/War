@@ -17,6 +17,7 @@ function fake<T = never>(): T {
   return new Proxy(function () {}, {
     get(_t, k: string) {
       if (k in store) return store[k];
+      if (k === "getTransform") return () => ({ a: 1, b: 0, c: 0, d: 1, e: 0, f: 0 });
       if (k === "getContext") return () => fake();
       if (k === "measureText") return () => ({ width: 10 });
       if (k === "getBoundingClientRect") return () => ({ left: 0, top: 0, width: 100, height: 20 });

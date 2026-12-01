@@ -28,7 +28,7 @@ import { colorFor } from "../render/palette.ts";
 import { motion } from "../render/motion.ts";
 import { ISO_K, type IsoCamera } from "./iso-camera.ts";
 import { GroundProj } from "./ground-proj.ts";
-import { TerrainVoxels } from "./terrain-voxels.ts";
+import { newCanvas, TerrainVoxels } from "./terrain-voxels.ts";
 import { PropField, propSprite, LIT, DIM, DARK } from "./props.ts";
 import { dirFor, FOE, FRIEND, scaleBucket, spriteFor } from "./voxel/raster.ts";
 import type { Pose } from "./voxel/units.ts";
@@ -38,6 +38,8 @@ const SKY_BOTTOM = "#dfe8dc";
 
 /** Below this zoom each company also gets a soft halo, because single men get small. */
 const HALO_ZOOM = 0.75;
+/** Screen pixels of fog baked beyond each edge of the view, so a pan does not force a re-bake. */
+const FOG_PAD = 192;
 /** How long an enemy company's last-seen mark lasts, and how long it holds full strength. */
 const MEMORY_TICKS = 14 * TICK_RATE;
 const MEMORY_HOLD_TICKS = TICK_RATE;
@@ -59,6 +61,13 @@ type Body = { x: number; y: number; a: number; player: number; born: number; mou
 
 /** Anything drawn in the standing pass. */
 type Stand = { d: number; sx: number; sy: number; img: CanvasImageSource; w: number; h: number; ox: number; oy: number; s: number; alpha: number };
+
+/** The fog, baked once into an offscreen canvas, and what it was baked for. */
+type FogBake = {
+  canvas: HTMLCanvasElement | OffscreenCanvas; ctx: CanvasRenderingContext2D;
+  scale: number; cx: number; cy: number; fz: number; zoom: number; quarter: number; viewW: number; viewH: number;
+  revision: number; hash: number; any: boolean; c0x: number; c0y: number; c1x: number; c1y: number;
+};
 
 const MOUNTED: ReadonlySet<UnitTypeId> = new Set<UnitTypeId>(["horse", "scout", "lancer", "wagon", "siege"] as UnitTypeId[]);
 
@@ -84,6 +93,7 @@ export class VoxelRenderer {
   private bodies: Body[] = [];
   private seed = 0x2545f491;
   private stands: Stand[] = [];
+  private fogBake: FogBake | null = null;
 
   constructor(ctx: CanvasRenderingContext2D, world: World, viewer: number) {
     this.ctx = ctx;
@@ -228,28 +238,85 @@ export class VoxelRenderer {
 
   // -- fog --------------------------------------------------------------------
 
+  /**
+   * Fog is baked into one offscreen canvas and blitted: thousands of little
+   * tile quads per frame was the most expensive thing on screen. A bake is
+   * reused while the shading of the fog cells it covers, the zoom, the turn,
+   * the viewport and the terrain are unchanged and the camera has panned
+   * less than three quarters of FOG_PAD pixels from where it was baked.
+   */
   private drawFog(world: World, cam: IsoCamera): void {
     const ctx = this.ctx;
+    const scale = ctx.getTransform().a;
+    let bake = this.fogBake;
+    let shift = bake ? cam.project(bake.cx, bake.cy, bake.fz) : null;
+    const reusable = bake !== null && shift !== null && bake.scale === scale && bake.zoom === cam.zoom &&
+      bake.quarter === cam.quarter && bake.viewW === cam.viewW && bake.viewH === cam.viewH &&
+      bake.revision === world.terrain.revision &&
+      Math.abs(shift.sx - cam.viewW / 2) < FOG_PAD * 0.75 && Math.abs(shift.sy - cam.viewH / 2) < FOG_PAD * 0.75 &&
+      bake.hash === this.fogHash(world, bake);
+    if (!reusable) {
+      bake = this.bakeFog(world, cam, scale);
+      shift = cam.project(bake.cx, bake.cy, bake.fz);
+    }
+    if (!bake || !shift || !bake.any) return;
+    // The bake's centre sits where the camera was; it lands (shift) from the view centre now.
+    ctx.drawImage(
+      bake.canvas as CanvasImageSource,
+      Math.round(shift.sx - cam.viewW / 2 - FOG_PAD), Math.round(shift.sy - cam.viewH / 2 - FOG_PAD),
+      cam.viewW + FOG_PAD * 2, cam.viewH + FOG_PAD * 2,
+    );
+  }
+
+  /** The shading state of every fog cell a bake covers, folded into one number. */
+  private fogHash(world: World, bake: FogBake): number {
+    let h = 2166136261;
+    for (let cy = bake.c0y; cy <= bake.c1y; cy++) {
+      for (let cx = bake.c0x; cx <= bake.c1x; cx++) {
+        h = Math.imul(h ^ this.perception.shade(world, cx * FOG_CELL + 1, cy * FOG_CELL + 1), 16777619);
+      }
+    }
+    return h >>> 0;
+  }
+
+  private bakeFog(world: World, cam: IsoCamera, scale: number): FogBake {
     const grid = world.terrain;
-    const b = cam.bounds(TILE_SIZE * 2);
-    const tx0 = Math.max(0, Math.floor(b.x0 / TILE_SIZE));
-    const ty0 = Math.max(0, Math.floor(b.y0 / TILE_SIZE));
-    const tx1 = Math.min(grid.width - 1, Math.floor(b.x1 / TILE_SIZE));
-    const ty1 = Math.min(grid.height - 1, Math.floor(b.y1 / TILE_SIZE));
     const T = TILE_SIZE;
+    const w = cam.viewW + FOG_PAD * 2;
+    const h = cam.viewH + FOG_PAD * 2;
+    const pw = Math.ceil(w * scale);
+    const ph = Math.ceil(h * scale);
+    let bake = this.fogBake;
+    if (!bake || bake.canvas.width !== pw || bake.canvas.height !== ph) {
+      const { canvas, ctx } = newCanvas(pw, ph);
+      bake = { canvas, ctx, scale, cx: 0, cy: 0, fz: 0, zoom: 0, quarter: 0, viewW: 0, viewH: 0, revision: -1, hash: 0, any: false, c0x: 0, c0y: 0, c1x: 0, c1y: 0 };
+      this.fogBake = bake;
+    }
+    bake.scale = scale;
+    bake.cx = cam.x; bake.cy = cam.y; bake.fz = cam.focusZ;
+    bake.zoom = cam.zoom; bake.quarter = cam.quarter;
+    bake.viewW = cam.viewW; bake.viewH = cam.viewH;
+    bake.revision = grid.revision;
+
+    const b = cam.bounds(T * 2 + FOG_PAD / (ISO_K * cam.zoom));
+    const tx0 = Math.max(0, Math.floor(b.x0 / T));
+    const ty0 = Math.max(0, Math.floor(b.y0 / T));
+    const tx1 = Math.min(grid.width - 1, Math.floor(b.x1 / T));
+    const ty1 = Math.min(grid.height - 1, Math.floor(b.y1 / T));
+    const cell = FOG_CELL / T;
+    bake.c0x = Math.floor(tx0 / cell); bake.c1x = Math.floor(tx1 / cell);
+    bake.c0y = Math.floor(ty0 / cell); bake.c1y = Math.floor(ty1 / cell);
+    bake.hash = this.fogHash(world, bake);
+
     const dim = new Path2D();
     const dark = new Path2D();
     let anyDim = false;
     let anyDark = false;
     // The two neighbours whose side faces show, in world tile steps.
-    const q = cam.quarter & 3;
-    const fronts = [[[1, 0], [0, 1]], [[0, 1], [-1, 0]], [[-1, 0], [0, -1]], [[0, -1], [1, 0]]][q];
-    const cell = FOG_CELL / T;
+    const fronts = [[[1, 0], [0, 1]], [[0, 1], [-1, 0]], [[-1, 0], [0, -1]], [[0, -1], [1, 0]]][cam.quarter & 3];
     for (let ty = ty0; ty <= ty1; ty++) {
       for (let tx = tx0; tx <= tx1; tx++) {
-        const fx = Math.floor(tx / cell) * FOG_CELL + 1;
-        const fy = Math.floor(ty / cell) * FOG_CELL + 1;
-        const state = this.perception.shade(world, fx, fy);
+        const state = this.perception.shade(world, Math.floor(tx / cell) * FOG_CELL + 1, Math.floor(ty / cell) * FOG_CELL + 1);
         if (state === SEEN_NOW) continue;
         const remembered = state === SEEN_BEFORE || state === SEEN_OBSCURED;
         const path = remembered ? dim : dark;
@@ -270,14 +337,23 @@ export class VoxelRenderer {
         }
       }
     }
-    if (anyDim) {
-      ctx.fillStyle = "rgba(40, 34, 26, 0.32)";
-      ctx.fill(dim);
+    bake.any = anyDim || anyDark;
+    const c = bake.ctx;
+    c.setTransform(1, 0, 0, 1, 0, 0);
+    c.clearRect(0, 0, bake.canvas.width, bake.canvas.height);
+    if (bake.any) {
+      c.setTransform(scale, 0, 0, scale, FOG_PAD * scale, FOG_PAD * scale);
+      if (anyDim) {
+        c.fillStyle = "rgba(40, 34, 26, 0.32)";
+        c.fill(dim);
+      }
+      if (anyDark) {
+        c.fillStyle = "rgba(28, 24, 20, 0.74)";
+        c.fill(dark);
+      }
+      c.setTransform(1, 0, 0, 1, 0, 0);
     }
-    if (anyDark) {
-      ctx.fillStyle = "rgba(28, 24, 20, 0.74)";
-      ctx.fill(dark);
-    }
+    return bake;
   }
 
   /** Light level for a prop or a body at a world point. */
