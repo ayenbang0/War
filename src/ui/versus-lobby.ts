@@ -24,6 +24,7 @@ import {
   MatchmakingError,
 } from "../net/matchmaking.ts";
 import { isHost, type Transport } from "../net/transport.ts";
+import { relayOptions } from "../net/relay.ts";
 import { sendReady, sendSetup, waitForReady, waitForSetup } from "../net/session.ts";
 
 export type LobbyMatch = {
@@ -90,7 +91,7 @@ export function versusLobby(root: HTMLElement, onMatch: (match: LobbyMatch) => v
     rememberRoom(code);
     let transport: Transport;
     try {
-      transport = await connect(code);
+      transport = await connect(code, await relayOptions());
     } catch (err) {
       if (dead || myAttempt !== attempt) return;
       setPhase({ kind: "entry", error: describeConnectError(err) });

@@ -12,6 +12,31 @@
 
 interface Env {
   ASSETS: { fetch: typeof fetch };
+  /** Cloudflare Realtime TURN key id and API token (wrangler secrets). Unset = no relay. */
+  TURN_KEY_ID?: string;
+  TURN_KEY_API_TOKEN?: string;
+}
+
+/** Lifetime of minted TURN credentials; one match is well inside this. */
+const TURN_TTL_SECONDS = 6 * 60 * 60;
+
+/**
+ * Mint short-lived TURN credentials so peers behind symmetric NATs can relay.
+ * 404 when the secrets are not configured (the client then stays STUN-only);
+ * 502 when Cloudflare refuses, so a bad key is visible and never silent.
+ */
+async function turnCredentials(env: Env): Promise<Response> {
+  if (!env.TURN_KEY_ID || !env.TURN_KEY_API_TOKEN) return new Response("TURN not configured", { status: 404 });
+  const upstream = await fetch(
+    `https://rtc.live.cloudflare.com/v1/turn/keys/${env.TURN_KEY_ID}/credentials/generate-ice-servers`,
+    {
+      method: "POST",
+      headers: { Authorization: `Bearer ${env.TURN_KEY_API_TOKEN}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ ttl: TURN_TTL_SECONDS }),
+    },
+  );
+  if (!upstream.ok) return new Response("TURN credential request failed: " + upstream.status, { status: 502 });
+  return new Response(upstream.body, { headers: { "Content-Type": "application/json", "Cache-Control": "no-store" } });
 }
 
 const PREFIX = "/War";
@@ -40,6 +65,8 @@ export default {
     if (url.pathname !== `${PREFIX}/` && !url.pathname.startsWith(`${PREFIX}/`)) {
       return new Response("Not found", { status: 404 });
     }
+
+    if (url.pathname === `${PREFIX}/turn`) return turnCredentials(env);
 
     // `assets.html_handling` is "none", so the asset worker only answers
     // exact paths and never emits prefix-less redirects of its own
