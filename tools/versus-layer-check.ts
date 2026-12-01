@@ -44,6 +44,13 @@ const win = {
   clearInterval: (id: number) => { const t = timers[id - 1]; if (t) t.every = Infinity; },
 };
 (globalThis as unknown as { document: unknown }).document = doc;
+// The voxel renderer batches fog and shadows into Path2D objects.
+(globalThis as unknown as { Path2D: unknown }).Path2D = class {
+  moveTo(): void {}
+  lineTo(): void {}
+  closePath(): void {}
+  ellipse(): void {}
+};
 
 class Mem implements Transport {
   peer!: Mem;

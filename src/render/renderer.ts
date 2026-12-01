@@ -131,6 +131,20 @@ export class Renderer {
   }
 
   /**
+   * Versus (iso view): only the overlays that ride on the ground -- ability
+   * fields, specials, recovery countdowns, sappers at work and their works --
+   * drawn through whatever camera the caller hands in. The versus view passes
+   * a ground-plane camera and an iso transform; the story never calls this.
+   */
+  drawGroundOverlays(world: World, cam: Camera, prev: Snapshot, now: number, viewer: number): void {
+    this.drawWorkings(world, cam, viewer, now);
+    this.drawFields(world, cam, now, viewer);
+    this.drawRecovering(world, cam, viewer);
+    this.drawSpecials(world, cam, now, viewer, prev);
+    this.drawWorks(world, cam, now, viewer);
+  }
+
+  /**
    * The state of the ground that changes every tick, drawn live over the
    * baked chunks: cracks spreading through a wall as it is battered, and fire.
    *

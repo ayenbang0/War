@@ -16,11 +16,13 @@
  * Each player's army comes in from the controller, already exchanged and
  * validated, and the match epoch is the setup's `round`.
  *
- * The layer is the story BattleLayer, parameterised: this file only owns the
+ * The view is the voxel VersusView (src/versus/battle-view.ts): this file only owns the
  * session side (the BattleNet) and the versus DOM around it.
  */
 
-import { BattleLayer, type BattleNet } from "./battle-layer.ts";
+import { VersusView, type VersusNet } from "../versus/battle-view.ts";
+import type { VoxelRenderer } from "../versus/renderer.ts";
+import type { IsoCamera } from "../versus/iso-camera.ts";
 import { battleWorld, type BattleConfig } from "./battle-config.ts";
 import type { World } from "../sim/world.ts";
 import type { ArmyList } from "../content/army.ts";
@@ -31,7 +33,6 @@ import type { OrderBody } from "../sim/orders.ts";
 import type { Outcome } from "../sim/victory.ts";
 import { DeploymentSession, LockstepSession } from "../net/session.ts";
 import { isHost, type Transport } from "../net/transport.ts";
-import type { Camera } from "../render/camera.ts";
 
 /** The page elements a versus battle draws into. */
 export type VersusEnv = {
@@ -99,7 +100,7 @@ export class VersusBattle {
   private readonly hooks: VersusBattleHooks;
 
   private phase: Phase = "deploying";
-  private layer: BattleLayer | null = null;
+  private layer: VersusView | null = null;
   private deployment: DeploymentSession | null = null;
   private session: LockstepSession | null = null;
   /** Setup orders staged locally, in staging order. Place orders among them are drawn as ghosts. */
@@ -149,7 +150,7 @@ export class VersusBattle {
     this.staged = [];
     const config = versusConfig(this.setup, this.armies);
     const player = this.player;
-    const net: BattleNet = {
+    const net: VersusNet = {
       emit: (body) => {
         if (this.phase === "deploying" && this.deployment) {
           this.deployment.deploy(body);
@@ -169,9 +170,10 @@ export class VersusBattle {
         this.phase === "live" && this.session !== null && !this.session.done &&
         !this.session.desynced && !this.session.failed && !this.session.peerLost && !this.session.canAdvance(),
       markReady: () => this.markReady(),
-      overlay: (ctx, cam) => this.drawGhosts(ctx, cam),
+      overlay: (ctx, view, cam) => this.drawGhosts(ctx, view, cam),
+      status: () => this.linkStatus(),
     };
-    this.layer = new BattleLayer(
+    this.layer = new VersusView(
       config,
       { win: this.env.win, canvas: this.env.canvas, ctx: this.env.ctx, hud: this.env.hud, abilityRoot: this.env.abilityRoot },
       {
@@ -179,7 +181,7 @@ export class VersusBattle {
         requestLeave: () => this.confirmLeave(),
         simHeld: () => this.modal !== null,
       },
-      { player, aiPlayers: [], net },
+      { player, net },
     );
     // The layer builds the world it renders; the session must drive that same object.
     this.deployment = new DeploymentSession(this.transport, this.layer.world, {
@@ -318,29 +320,63 @@ export class VersusBattle {
   }
 
   /** Staged placements, as gold rings where each carried company would land. */
-  private drawGhosts(ctx: CanvasRenderingContext2D, cam: Camera): void {
-    if (this.phase !== "deploying") return;
-    ctx.save();
-    ctx.strokeStyle = "rgba(150, 110, 20, 0.85)";
-    ctx.lineWidth = 2;
-    ctx.setLineDash([6, 4]);
-    for (const body of this.staged) {
-      if (body.kind !== "place") continue;
-      const sx = cam.worldToScreenX(body.x);
-      const sy = cam.worldToScreenY(body.y);
-      const r = Math.max(10, 26 * cam.zoom);
+  /**
+   * Staged placements, drawn where the company will stand once both sides
+   * are ready: each man as a pale voxel figure at his new place, with a line
+   * from where the company is now. The shared world has not moved them yet.
+   */
+  private drawGhosts(ctx: CanvasRenderingContext2D, view: VoxelRenderer, cam: IsoCamera): void {
+    if (this.phase !== "deploying" || !this.layer) return;
+    const world = this.layer.world;
+    const s = world.soldiers;
+    // The last placement of each company wins, as it will when applied.
+    const last = new Map<number, { x: number; y: number }>();
+    for (const body of this.staged) if (body.kind === "place") last.set(body.squad, { x: body.x, y: body.y });
+    const proj = view.ground(cam);
+    for (const [squad, to] of last) {
+      const g = world.groupById(squad);
+      if (!g || g.player !== this.player) continue;
+      let cx = 0;
+      let cy = 0;
+      let n = 0;
+      for (const m of g.members) {
+        if (s.alive[m] !== 1) continue;
+        cx += s.x[m];
+        cy += s.y[m];
+        n++;
+      }
+      if (n === 0) continue;
+      cx /= n;
+      cy /= n;
+      const dx = to.x - cx;
+      const dy = to.y - cy;
+      ctx.save();
+      ctx.strokeStyle = "rgba(255, 236, 170, 0.9)";
+      ctx.lineWidth = 2;
+      ctx.setLineDash([6, 5]);
       ctx.beginPath();
-      ctx.arc(sx, sy, r, 0, Math.PI * 2);
+      ctx.moveTo(...proj.at(cx, cy));
+      ctx.lineTo(...proj.at(to.x, to.y));
       ctx.stroke();
       ctx.beginPath();
-      ctx.moveTo(sx - r, sy);
-      ctx.lineTo(sx + r, sy);
-      ctx.moveTo(sx, sy - r);
-      ctx.lineTo(sx, sy + r);
+      proj.ring(ctx, to.x, to.y, g.radius + 8, 10);
       ctx.stroke();
+      ctx.restore();
+      for (const m of g.members) {
+        if (s.alive[m] !== 1) continue;
+        view.drawFigure(cam, world.typeOf(m), s.x[m] + dx, s.y[m] + dy, s.facing[m], true, 0.55);
+      }
     }
-    ctx.restore();
   }
+
+  /** The link's state for the HUD, while it is down and being mended. */
+  private linkStatus(): string | null {
+    const s = this.session ?? this.deployment;
+    if (!s || !s.reconnecting) return null;
+    const left = s.reconnectSecondsLeft;
+    return "connection lost - reconnecting" + (left !== null ? " (" + left + "s)" : "");
+  }
+
 
   private showModal(fill: (box: HTMLElement) => void): void {
     this.clearModal();

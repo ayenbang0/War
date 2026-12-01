@@ -4,3 +4,4 @@ dist/
 *.local
 .wrangler/
 tmp/
+dist-harness/
