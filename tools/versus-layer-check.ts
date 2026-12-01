@@ -9,6 +9,7 @@
  */
 import { VersusBattle, type VersusEnv } from "../src/app/versus-battle.ts";
 import type { Transport, Unsubscribe, WireMessage } from "../src/net/transport.ts";
+import { suggestVersusArmy } from "../src/content/versus.ts";
 
 /** An element that accepts any property, method call or child. */
 function fake<T = never>(): T {
@@ -66,9 +67,11 @@ ta.peer = tb; tb.peer = ta;
 const env = (): VersusEnv => ({
   win: win as unknown as Window, canvas: fake<HTMLCanvasElement>(), ctx: fake<CanvasRenderingContext2D>(), hud: fake<HTMLElement>(), abilityRoot: fake<HTMLElement>(),
 });
-const setup = { mapId: "proving-ground", modeId: "rout", seed: 7, budget: 140 };
-const a = new VersusBattle(env(), ta, setup, fake<HTMLElement>(), () => {});
-const b = new VersusBattle(env(), tb, setup, fake<HTMLElement>(), () => {});
+const setup = { mapId: "proving-ground", modeId: "rout", seed: 7, budget: 140, round: 0 };
+const armies = [suggestVersusArmy(setup, "maneuver"), suggestVersusArmy(setup, "aggressive")] as const;
+const hooks = { onRematch: () => {}, onExit: () => {} };
+const a = new VersusBattle(env(), ta, setup, armies, fake<HTMLElement>(), hooks);
+const b = new VersusBattle(env(), tb, setup, armies, fake<HTMLElement>(), hooks);
 a.start();
 b.start();
 

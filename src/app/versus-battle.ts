@@ -9,7 +9,12 @@
  *      canonical order and returns the LockstepSession, which drives the sim
  *      at 20 Hz. Pen orders go through the commander's session hook: issued
  *      with a delay and broadcast, never applied locally outside the session;
- *   3. over -- a result screen (or opponent-left, or desync), and rematch.
+ *   3. over -- a result screen (or opponent-left, or desync). Rematch and
+ *      leaving are the controller's (src/versus/app.ts): this class only
+ *      reports which the player pressed.
+ *
+ * Each player's army comes in from the controller, already exchanged and
+ * validated, and the match epoch is the setup's `round`.
  *
  * The layer is the story BattleLayer, parameterised: this file only owns the
  * session side (the BattleNet) and the versus DOM around it.
@@ -18,12 +23,13 @@
 import { BattleLayer, type BattleNet } from "./battle-layer.ts";
 import { battleWorld, type BattleConfig } from "./battle-config.ts";
 import type { World } from "../sim/world.ts";
+import type { ArmyList } from "../content/army.ts";
 import type { FieldedSquad } from "../sim/layers.ts";
 import { COMMANDERS } from "../content/commanders.ts";
-import { versusArmies, versusLevel, validateVersusSetup, type VersusSetup } from "../content/versus.ts";
+import { versusLevel, validateVersusSetup, validateVersusArmy, type VersusSetup } from "../content/versus.ts";
 import type { OrderBody } from "../sim/orders.ts";
 import type { Outcome } from "../sim/victory.ts";
-import { DeploymentSession, LockstepSession, sendSetup } from "../net/session.ts";
+import { DeploymentSession, LockstepSession } from "../net/session.ts";
 import { isHost, type Transport } from "../net/transport.ts";
 import type { Camera } from "../render/camera.ts";
 
@@ -38,26 +44,38 @@ export type VersusEnv = {
 
 type Phase = "deploying" | "live" | "over";
 
+/** What the player chose on a closing screen. The controller owns both. */
+export type VersusBattleHooks = {
+  /** Rematch pressed on the result screen. The battle is still up; the controller disposes it. */
+  readonly onRematch: () => void;
+  /** Leave / back to lobby. The battle has already disposed itself and closed the transport. */
+  readonly onExit: () => void;
+};
+
 /**
- * The battle a VersusSetup describes. Both peers derive it identically:
- * same level (host seed, mode victory), same point-buy armies, no machine
- * commander on either side.
+ * The battle a VersusSetup and the two picked armies describe. Both peers
+ * derive it identically: same level (host seed, mode victory), player 0's
+ * army then player 1's (each with the abilities it bought), no machine
+ * commander on either side. Both lists are validated against the budget again
+ * here, so no path can build a world from an illegal list.
  */
-export function versusConfig(setup: VersusSetup): BattleConfig {
+export function versusConfig(setup: VersusSetup, armies: readonly [ArmyList, ArmyList]): BattleConfig {
   const validated = validateVersusSetup(setup);
+  const a = validateVersusArmy(armies[0], validated.budget);
+  const b = validateVersusArmy(armies[1], validated.budget);
   return {
     mode: "battle",
     level: versusLevel(validated),
-    armies: versusArmies(validated.budget),
+    armies: [a, b],
     commander: COMMANDERS.badger,
     difficulty: "captain",
-    abilities: [[], []],
+    abilities: [a.abilities ?? [], b.abilities ?? []],
   };
 }
 
 /** The same battle, with the world built headless (tests; the live layer builds its own). */
-export function versusBattleWorld(setup: VersusSetup): VersusBuilt {
-  const config = versusConfig(setup);
+export function versusBattleWorld(setup: VersusSetup, armies: readonly [ArmyList, ArmyList]): VersusBuilt {
+  const config = versusConfig(setup, armies);
   const built = battleWorld(config, { aiPlayers: [] });
   return { config, world: built.world, fielded: built.fielded };
 }
@@ -75,9 +93,10 @@ export class VersusBattle {
 
   private readonly env: VersusEnv;
   private readonly transport: Transport;
-  private setup: VersusSetup;
+  private readonly setup: VersusSetup;
+  private readonly armies: readonly [ArmyList, ArmyList];
   private readonly root: HTMLElement;
-  private readonly onExit: () => void;
+  private readonly hooks: VersusBattleHooks;
 
   private phase: Phase = "deploying";
   private layer: BattleLayer | null = null;
@@ -90,26 +109,37 @@ export class VersusBattle {
   private deployState: HTMLElement | null = null;
   private poll: number | null = null;
   private readonly detachKeys: () => void;
-  /** Rematch setups arrive on the transport while a result is showing. */
-  private readonly unsubMessage: () => void;
   private gone = false;
   /**
-   * Match epoch on this transport: 0 for the lobby's match, +1 per rematch.
-   * Both peers rebuild once per setup message, so the counts agree; the
-   * sessions drop any other epoch's traffic (the last match's tail).
+   * Match epoch on this transport: the setup's round (0 for the lobby's match,
+   * +1 per rematch). Both peers read it from the same setup message, so they
+   * always agree; the sessions drop any other epoch's traffic (the last
+   * match's tail).
    */
-  private epoch = 0;
+  private readonly epoch: number;
+  /** A line under the result, e.g. "Your opponent wants a rematch." */
+  private resultNote: HTMLElement | null = null;
 
-  constructor(env: VersusEnv, transport: Transport, setup: VersusSetup, root: HTMLElement, onExit: () => void) {
+  /**
+   * `armies` is player 0's then player 1's (host first). The controller has
+   * already exchanged and validated them; the epoch is `setup.round`.
+   */
+  constructor(
+    env: VersusEnv,
+    transport: Transport,
+    setup: VersusSetup,
+    armies: readonly [ArmyList, ArmyList],
+    root: HTMLElement,
+    hooks: VersusBattleHooks,
+  ) {
     this.env = env;
     this.transport = transport;
     this.setup = validateVersusSetup(setup);
+    this.armies = armies;
     this.root = root;
-    this.onExit = onExit;
+    this.hooks = hooks;
+    this.epoch = this.setup.round ?? 0;
     this.player = isHost(transport) ? 0 : 1;
-    this.unsubMessage = transport.onMessage((msg) => {
-      if (msg.t === "setup" && this.phase === "over" && !this.gone) this.acceptRematch(msg.setup);
-    });
     this.detachKeys = this.attachKeys();
   }
 
@@ -117,7 +147,7 @@ export class VersusBattle {
   start(): void {
     this.phase = "deploying";
     this.staged = [];
-    const config = versusConfig(this.setup);
+    const config = versusConfig(this.setup, this.armies);
     const player = this.player;
     const net: BattleNet = {
       emit: (body) => {
@@ -164,12 +194,15 @@ export class VersusBattle {
     this.poll = this.env.win.setInterval(() => this.maybeBegin(), 250);
   }
 
-  /** Tear everything down. The transport is closed: leaving ends the match. */
-  dispose(): void {
+  /**
+   * Tear everything down. By default the transport is closed too: leaving
+   * ends the match. A rematch keeps it (`keepTransport`), because the next
+   * round runs over the same link.
+   */
+  dispose(keepTransport = false): void {
     if (this.gone) return;
     this.gone = true;
     if (this.poll !== null) this.env.win.clearInterval(this.poll);
-    this.unsubMessage();
     this.detachKeys();
     this.session?.dispose();
     this.deployment?.dispose();
@@ -179,11 +212,23 @@ export class VersusBattle {
     this.clearDeployBar();
     this.layer?.teardown();
     this.layer = null;
+    this.resultNote = null;
+    if (keepTransport) return;
     try {
       this.transport.close();
     } catch {
       /* already closed */
     }
+  }
+
+  /** The match is over (result, opponent gone, desync or failure). */
+  get over(): boolean {
+    return this.phase === "over";
+  }
+
+  /** Say something under the result, e.g. that the opponent wants a rematch. */
+  setResultNote(text: string): void {
+    if (this.resultNote) this.resultNote.textContent = text;
   }
 
   // -- deployment -----------------------------------------------------------
@@ -322,7 +367,6 @@ export class VersusBattle {
     this.phase = "over";
     const verdict =
       outcome.winner === this.player ? "VICTORY" : outcome.winner < 0 ? "DRAW" : "DEFEAT";
-    const host = !isHost(this.transport) ? false : true;
     this.showModal((box) => {
       const doc = this.env.win.document;
       const h = doc.createElement("h2");
@@ -330,30 +374,35 @@ export class VersusBattle {
       h.textContent = verdict;
       const p = doc.createElement("p");
       p.className = "versus-detail";
-      p.textContent = outcome.reason + " — " + outcome.detail + " — tick " + (this.layer?.world.tick ?? 0);
+      p.textContent = outcome.reason + " — " + outcome.detail;
       box.append(h, p);
       const row = doc.createElement("div");
       row.className = "versus-row";
       const rematch = doc.createElement("button");
       rematch.type = "button";
+      rematch.className = "versus-primary";
       rematch.textContent = "Rematch";
-      rematch.addEventListener("click", () => this.rematch());
+      rematch.addEventListener("click", () => {
+        if (!this.gone) this.hooks.onRematch();
+      });
       const leave = doc.createElement("button");
       leave.type = "button";
       leave.textContent = "Leave";
-      leave.addEventListener("click", () => {
-        this.dispose();
-        this.onExit();
-      });
+      leave.addEventListener("click", () => this.exit());
       row.append(rematch, leave);
       box.append(row);
-      if (!host) {
-        const note = doc.createElement("p");
-        note.className = "versus-note";
-        note.textContent = "Rematch keeps these settings with a fresh seed; the host starts it.";
-        box.append(note);
-      }
+      const note = doc.createElement("p");
+      note.className = "versus-note";
+      note.textContent = "A rematch keeps the map and mode, with fresh ground. You pick your army again.";
+      box.append(note);
+      this.resultNote = note;
     });
+  }
+
+  /** Leave for good: close everything, then hand back to the controller. */
+  private exit(): void {
+    this.dispose();
+    this.hooks.onExit();
   }
 
   private showLeft(): void {
@@ -370,10 +419,7 @@ export class VersusBattle {
       const leave = doc.createElement("button");
       leave.type = "button";
       leave.textContent = "Back to lobby";
-      leave.addEventListener("click", () => {
-        this.dispose();
-        this.onExit();
-      });
+      leave.addEventListener("click", () => this.exit());
       box.append(h, p, leave);
     });
   }
@@ -393,10 +439,7 @@ export class VersusBattle {
       const leave = doc.createElement("button");
       leave.type = "button";
       leave.textContent = "Back to lobby";
-      leave.addEventListener("click", () => {
-        this.dispose();
-        this.onExit();
-      });
+      leave.addEventListener("click", () => this.exit());
       box.append(h, p, leave);
     });
   }
@@ -417,10 +460,7 @@ export class VersusBattle {
       const leave = doc.createElement("button");
       leave.type = "button";
       leave.textContent = "Back to lobby";
-      leave.addEventListener("click", () => {
-        this.dispose();
-        this.onExit();
-      });
+      leave.addEventListener("click", () => this.exit());
       box.append(h, p, leave);
     });
   }
@@ -444,60 +484,10 @@ export class VersusBattle {
       const go = doc.createElement("button");
       go.type = "button";
       go.textContent = "Leave";
-      go.addEventListener("click", () => {
-        this.dispose();
-        this.onExit();
-      });
+      go.addEventListener("click", () => this.exit());
       row.append(stay, go);
       box.append(h, p, row);
     });
-  }
-
-  // -- rematch ------------------------------------------------------------------
-
-  /** Host only: fresh seed, same settings, straight back to deployment. */
-  private rematch(): void {
-    if (!isHost(this.transport)) return;
-    const doc = this.env.win.document;
-    const seed = (doc.defaultView?.crypto?.getRandomValues(new Uint32Array(1))[0] ?? ((Math.random() * 0x100000000) >>> 0));
-    const next: VersusSetup = { ...this.setup, seed };
-    try {
-      sendSetup(this.transport, next);
-    } catch {
-      return;
-    }
-    this.rebuild(next);
-  }
-
-  /** Guest: the host's rematch setup arrives while the result shows. */
-  private acceptRematch(raw: unknown): void {
-    let next: VersusSetup;
-    try {
-      next = validateVersusSetup(raw);
-    } catch {
-      return;
-    }
-    this.rebuild(next);
-  }
-
-  /**
-   * Back to deployment on the same transport, one epoch on. A peer still
-   * finishing the old match can keep sending its batches after we rebuild;
-   * they carry the old epoch, so the new sessions drop them.
-   */
-  private rebuild(next: VersusSetup): void {
-    if (this.poll !== null) this.env.win.clearInterval(this.poll);
-    this.session?.dispose();
-    this.deployment?.dispose();
-    this.session = null;
-    this.deployment = null;
-    this.clearModal();
-    this.clearDeployBar();
-    this.layer?.teardown();
-    this.layer = null;
-    this.setup = next;
-    this.epoch++;
-    this.start();
   }
 
   // -- keys ---------------------------------------------------------------------

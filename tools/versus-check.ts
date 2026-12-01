@@ -20,7 +20,7 @@ import {
   VERSUS_MAPS,
   VERSUS_MODES,
   validateVersusSetup,
-  versusArmies,
+  suggestVersusArmy,
   versusLevel,
   type VersusSetup,
 } from "../src/content/versus.ts";
@@ -250,12 +250,23 @@ function makePair(
   }
   add("all nine map/mode setups build", built === VERSUS_MAPS.length * VERSUS_MODES.length);
   add("deployment zones mirror across the centre line", mirrored === checked, mirrored + "/" + checked);
-  const [left, right] = versusArmies(140);
-  const sameList = left !== undefined && right !== undefined &&
-    left.doctrine === right.doctrine &&
-    left.squads.length === right.squads.length &&
-    left.squads.every((s, i) => s === right.squads[i]);
-  add("both sides field the same point-buy army", sameList);
+  let legal = 0;
+  let suggested = 0;
+  for (const m of VERSUS_MAPS) {
+    for (const v of VERSUS_MODES) {
+      for (const budget of [60, 100, 140, 180, 300]) {
+        suggested++;
+        const setup = validateVersusSetup({ mapId: m.id, modeId: v.id, seed: 5, budget });
+        try {
+          suggestVersusArmy(setup);
+          legal++;
+        } catch {
+          /* counted as a miss */
+        }
+      }
+    }
+  }
+  add("every suggested army is legal for its budget", legal === suggested, legal + "/" + suggested);
 }
 
 // -- 4. two peers, one setup, identical hashes to an outcome -----------------
@@ -271,13 +282,15 @@ function makePair(
     // Not the default: both sessions must take it from the setup.
     inputDelay: 5,
   });
+  // Two different picked armies, as the picker would send them.
+  const picked = [suggestVersusArmy(setup, "aggressive"), suggestVersusArmy(setup, "defensive")] as const;
   const config: BattleConfig = {
     mode: "battle",
     level: versusLevel(setup),
-    armies: versusArmies(setup.budget),
+    armies: [picked[0], picked[1]],
     commander: COMMANDERS.badger,
     difficulty: "captain",
-    abilities: [[], []],
+    abilities: [picked[0].abilities ?? [], picked[1].abilities ?? []],
   };
   const buildPeer = (): World => battleWorld(config, { aiPlayers: [] }).world;
   const wa = buildPeer();

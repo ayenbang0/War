@@ -5,8 +5,8 @@
  * the same room code; Trystero pairs them with no accounts and no server.
  * Whoever holds the lexicographically lower transport id is the host
  * (isHost): the host picks the map, mode and budget, the guest sees the
- * choice and presses Ready, and both sides enter the battle on the same
- * validated VersusSetup. Step 3 of the versus shell.
+ * choice and presses Ready, and both sides go on to pick their armies on the
+ * same validated VersusSetup (src/versus/app.ts takes it from there).
  */
 
 import {
@@ -47,13 +47,23 @@ type Phase =
   | { readonly kind: "waiting-ready"; readonly code: string; readonly transport: Transport; readonly setup: VersusSetup }
   | { readonly kind: "guest-offer"; readonly code: string; readonly transport: Transport; readonly setup: VersusSetup };
 
+export type LobbyOptions = {
+  /** A line to show on the room-code screen, e.g. why the last match ended. */
+  readonly notice?: string;
+  /**
+   * Join the room in the address bar straight away (a shared ?room= link).
+   * Only on the first visit: after a match the player chooses again.
+   */
+  readonly autoJoin?: boolean;
+};
+
 /**
  * Show the lobby in `root`. Resolves nothing: `onMatch` fires once both
- * sides agreed and the battle should open. Returns a dispose that aborts a
- * pending connect and releases the screen.
+ * sides agreed and the armies should be picked. Returns a dispose that aborts
+ * a pending connect and releases the screen.
  */
-export function versusLobby(root: HTMLElement, onMatch: (match: LobbyMatch) => void): () => void {
-  let phase: Phase = { kind: "entry" };
+export function versusLobby(root: HTMLElement, onMatch: (match: LobbyMatch) => void, opts: LobbyOptions = {}): () => void {
+  let phase: Phase = { kind: "entry", error: opts.notice };
   /** Round trip to the guest, once the host has measured it. */
   const measuredRtt = new WeakMap<Transport, number | null>();
   let dead = false;
@@ -65,7 +75,7 @@ export function versusLobby(root: HTMLElement, onMatch: (match: LobbyMatch) => v
     onMatch(match);
   };
   /** A shared ?room= link joins on load, but a failure or a cancel must land, not loop. */
-  let autoJoined = false;
+  let autoJoined = opts.autoJoin === false;
 
   const render = (): void => {
     if (dead) return;
@@ -74,8 +84,11 @@ export function versusLobby(root: HTMLElement, onMatch: (match: LobbyMatch) => v
     wrap.className = "versus-lobby";
     const title = document.createElement("h1");
     title.className = "versus-title";
-    title.textContent = "War — versus";
-    wrap.append(title);
+    title.textContent = "WAR";
+    const tag = document.createElement("p");
+    tag.className = "versus-tagline";
+    tag.textContent = "Two commanders. One field. Pick your army and break theirs.";
+    wrap.append(title, tag);
     if (phase.kind === "entry") entryScreen(wrap, phase.error);
     else if (phase.kind === "connecting") connectingScreen(wrap, phase.code, phase.status);
     else if (phase.kind === "pick") hostScreen(wrap, phase.code, phase.transport);
@@ -239,7 +252,7 @@ export function versusLobby(root: HTMLElement, onMatch: (match: LobbyMatch) => v
     );
     const note = document.createElement("p");
     note.className = "versus-note";
-    note.textContent = "Both sides field the same point-buy army. Deployment zones mirror each other.";
+    note.textContent = "Each side picks its own army from the same purse. Deployment zones mirror each other.";
     const start = document.createElement("button");
     start.type = "button";
     start.className = "versus-primary";
@@ -288,7 +301,7 @@ export function versusLobby(root: HTMLElement, onMatch: (match: LobbyMatch) => v
     p.textContent = "Room " + code + " — the host offers " + describeSetup(setup) + ".";
     const note = document.createElement("p");
     note.className = "versus-note";
-    note.textContent = "Both sides field the same " + setup.budget + "-point army. Deployment zones mirror each other.";
+    note.textContent = "Each side picks its own " + setup.budget + "-point army next. Deployment zones mirror each other.";
     const ready = document.createElement("button");
     ready.type = "button";
     ready.className = "versus-primary";

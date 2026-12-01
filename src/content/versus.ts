@@ -7,14 +7,17 @@
  * level, armies and config from it, so the worlds match tick for tick.
  *
  * Fairness is structural: every map's deployment zones mirror each other
- * across the centre line, both sides field the same point-buy army from the
- * same budget, and the ground comes from the host's seed on both peers.
+ * across the centre line, both sides buy their own army from the same
+ * budget, and the ground comes from the host's seed on both peers.
  */
 
 import { TILE_SIZE } from "../sim/terrain.ts";
 import type { ControlPoint, VictoryConfig } from "../sim/victory.ts";
 import { levelById, type LevelDef } from "./levels/index.ts";
-import { defaultArmy, validate, type ArmyList } from "./army.ts";
+import { MAX_OF_ONE_ABILITY, MAX_SQUADS, suggestArmy, adviseFor, validate, type ArmyList } from "./army.ts";
+import { UNIT_TYPES, type UnitTypeId } from "./unit-types.ts";
+import { ABILITIES, type AbilityId } from "./abilities.ts";
+import { DOCTRINES, type DoctrineId } from "./doctrines.ts";
 
 /** Ground a versus match may be fought on: mirrored zones, open enough for 1v1. */
 export const VERSUS_MAPS = [
@@ -52,9 +55,14 @@ export const VERSUS_INPUT_DELAY_MAX = 10;
 /**
  * The match, as agreed in the lobby and carried in the transport `setup`
  * message. Serialisable JSON: map and mode ids, the host's seed, the budget,
- * and the input delay. Armies are derived from the budget, identically on
- * both peers. `inputDelay` is optional on the wire; validateVersusSetup
- * always fills it in.
+ * the input delay and the round. Each player picks an army from the budget
+ * and the two lists are exchanged before deployment (`army` messages, tagged
+ * with the round). `inputDelay` and `round` are optional on the wire;
+ * validateVersusSetup always fills them in.
+ *
+ * `round` is the match epoch on the transport: 0 for the lobby's match, +1 for
+ * every rematch. Carrying it in the setup (rather than both peers counting
+ * rematches) means the two can never disagree about which match they are in.
  */
 export type VersusSetup = {
   readonly mapId: string;
@@ -62,7 +70,11 @@ export type VersusSetup = {
   readonly seed: number;
   readonly budget: number;
   readonly inputDelay?: number;
+  readonly round?: number;
 };
+
+/** Highest round a setup may carry: generous, but finite so the epoch stays a small integer. */
+export const VERSUS_ROUND_MAX = 1_000_000;
 
 /** True for a value that names a versus map / mode. */
 export function isVersusMapId(id: unknown): id is VersusMapId {
@@ -105,12 +117,17 @@ export function validateVersusSetup(raw: unknown): VersusSetup {
         ", got " + String(inputDelay),
     );
   }
+  const round = v.round === undefined ? 0 : v.round;
+  if (!Number.isInteger(round) || (round as number) < 0 || (round as number) > VERSUS_ROUND_MAX) {
+    throw new Error("versus: round must be an integer 0.." + VERSUS_ROUND_MAX + ", got " + String(round));
+  }
   return {
     mapId: v.mapId,
     modeId: v.modeId,
     seed: v.seed as number,
     budget: v.budget as number,
     inputDelay: inputDelay as number,
+    round: round as number,
   };
 }
 
@@ -171,16 +188,60 @@ export function versusLevel(setup: VersusSetup): LevelDef {
 }
 
 /**
- * Both sides' armies: the same point-buy list from the same budget, so the
- * match is decided by commanding, not by list-building. Throws if the derived
- * lists ever fail army validation (a bug, not a lobby error).
+ * A player's first suggestion for a setup: a balanced list for the ground and
+ * the mode, spending the budget. The picker starts from this.
  */
-export function versusArmies(budget: number): [ArmyList, ArmyList] {
-  const list = defaultArmy("maneuver", budget);
+export function suggestVersusArmy(setup: VersusSetup, doctrine: DoctrineId = "maneuver"): ArmyList {
+  const level = versusLevel(validateVersusSetup(setup));
+  const list = suggestArmy(doctrine, setup.budget, adviseFor(level));
+  const check = validate(list, setup.budget);
+  if (!check.ok) throw new Error("versus: suggested army fails validation: " + check.problems.join("; "));
+  return list;
+}
+
+/**
+ * Check an army that came over the wire before a world is built from it.
+ *
+ * The peer's own picker only ever produces legal lists, but the message is
+ * just JSON from someone else's machine: anything malformed, unknown, over
+ * the purse or over a cap is refused here with a plain-language reason, and
+ * what comes back is a fresh, frozen copy holding only the known fields.
+ */
+export function validateVersusArmy(raw: unknown, budget: number): ArmyList {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) throw new Error("The army is not a list.");
+  const v = raw as Record<string, unknown>;
+  if (typeof v.doctrine !== "string" || !Object.prototype.hasOwnProperty.call(DOCTRINES, v.doctrine)) {
+    throw new Error("The army has an unknown doctrine.");
+  }
+  if (!Array.isArray(v.squads)) throw new Error("The army has no companies.");
+  if (v.squads.length === 0) throw new Error("The army has no companies.");
+  if (v.squads.length > MAX_SQUADS) throw new Error("The army has more than " + MAX_SQUADS + " companies.");
+  const squads: UnitTypeId[] = [];
+  for (const id of v.squads) {
+    if (typeof id !== "string" || !Object.prototype.hasOwnProperty.call(UNIT_TYPES, id)) {
+      throw new Error("The army has a company of an unknown kind.");
+    }
+    squads.push(id as UnitTypeId);
+  }
+  const abilities: AbilityId[] = [];
+  if (v.abilities !== undefined) {
+    if (!Array.isArray(v.abilities)) throw new Error("The army's orders in reserve are not a list.");
+    if (v.abilities.length > MAX_OF_ONE_ABILITY * Object.keys(ABILITIES).length) {
+      throw new Error("The army has too many orders in reserve.");
+    }
+    for (const id of v.abilities) {
+      if (typeof id !== "string" || !Object.prototype.hasOwnProperty.call(ABILITIES, id)) {
+        throw new Error("The army has an unknown order in reserve.");
+      }
+      abilities.push(id as AbilityId);
+    }
+  }
+  const list: ArmyList = Object.freeze({
+    doctrine: v.doctrine as DoctrineId,
+    squads: Object.freeze(squads),
+    abilities: Object.freeze(abilities),
+  });
   const check = validate(list, budget);
-  if (!check.ok) throw new Error("versus: derived army fails validation: " + check.problems.join("; "));
-  return [
-    { doctrine: list.doctrine, squads: list.squads.slice() },
-    { doctrine: list.doctrine, squads: list.squads.slice() },
-  ];
+  if (!check.ok) throw new Error("The army breaks the rules: " + check.problems.join("; ") + ".");
+  return list;
 }
