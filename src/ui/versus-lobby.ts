@@ -7,8 +7,26 @@
  * (isHost): the host picks the map, mode and budget, the guest sees the
  * choice and presses Ready, and both sides go on to pick their armies on the
  * same validated VersusSetup (src/versus/app.ts takes it from there).
+ *
+ * The lobby opens on a main menu (title, Practice vs Bots, Play Online,
+ * Settings) over the animated diorama from menu-scene.ts, mounted once per
+ * lobby lifetime. Practice collects a map/mode/purse/difficulty and hands a
+ * PracticeMatch to `onPractice`; when `onPractice` is absent (a headless
+ * harness standing the lobby in) the Practice key is hidden.
  */
 
+import { cue } from "../audio/sound.ts";
+import { DIFFICULTIES } from "../content/difficulty.ts";
+import {
+  PRACTICE_DIFFICULTIES,
+  type PracticeMatch,
+} from "../content/practice.ts";
+import {
+  buildPracticeMatch,
+  loadPracticeChoice,
+  parsePracticeChoice,
+  savePracticeChoice,
+} from "./menu-practice.ts";
 import {
   VERSUS_BUDGETS,
   VERSUS_BUDGET_DEFAULT,
@@ -34,6 +52,8 @@ import {
   waitForReady,
   waitForSetup,
 } from "../net/session.ts";
+import { mountMenuScene } from "./menu-scene.ts";
+import { openSettings } from "./settings-panel.ts";
 
 export type LobbyMatch = {
   readonly transport: Transport;
@@ -41,6 +61,8 @@ export type LobbyMatch = {
 };
 
 type Phase =
+  | { readonly kind: "menu" }
+  | { readonly kind: "practice" }
   | { readonly kind: "entry"; readonly error?: string }
   | { readonly kind: "connecting"; readonly code: string; readonly status?: string }
   | { readonly kind: "pick"; readonly code: string; readonly transport: Transport }
@@ -55,6 +77,12 @@ export type LobbyOptions = {
    * Only on the first visit: after a match the player chooses again.
    */
   readonly autoJoin?: boolean;
+  /**
+   * Practice is local (no transport): called with the player's setup and
+   * bot difficulty when they press Start on the practice screen. Absent,
+   * there is no Practice key (a harness standing the lobby in headless).
+   */
+  readonly onPractice?: (m: PracticeMatch) => void;
 };
 
 /**
@@ -63,7 +91,8 @@ export type LobbyOptions = {
  * a pending connect and releases the screen.
  */
 export function versusLobby(root: HTMLElement, onMatch: (match: LobbyMatch) => void, opts: LobbyOptions = {}): () => void {
-  let phase: Phase = { kind: "entry", error: opts.notice };
+  const autoRoom = opts.autoJoin === false ? null : roomFromUrl();
+  let phase: Phase = autoRoom ? { kind: "entry", error: opts.notice } : { kind: "menu" };
   /** Round trip to the guest, once the host has measured it. */
   const measuredRtt = new WeakMap<Transport, number | null>();
   let dead = false;
@@ -77,24 +106,42 @@ export function versusLobby(root: HTMLElement, onMatch: (match: LobbyMatch) => v
   /** A shared ?room= link joins on load, but a failure or a cancel must land, not loop. */
   let autoJoined = opts.autoJoin === false;
 
+  // The diorama lives behind every lobby screen, mounted once. In a
+  // headless context mountMenuScene fails soft (no canvas) by contract.
+  const sceneHost = document.createElement("div");
+  sceneHost.className = "menu-scene-host";
+  const screen = document.createElement("div");
+  screen.className = "menu-screen";
+  root.append(sceneHost, screen);
+  let disposeScene: () => void = () => {};
+  try {
+    disposeScene = mountMenuScene(sceneHost, { visible: () => !handedOff });
+  } catch {
+    disposeScene = () => {};
+  }
+
   const render = (): void => {
     if (dead) return;
-    root.replaceChildren();
+    screen.replaceChildren();
     const wrap = document.createElement("div");
     wrap.className = "versus-lobby";
-    const title = document.createElement("h1");
-    title.className = "versus-title";
-    title.textContent = "WAR";
-    const tag = document.createElement("p");
-    tag.className = "versus-tagline";
-    tag.textContent = "Two commanders. One field. Pick your army and break theirs.";
-    wrap.append(title, tag);
-    if (phase.kind === "entry") entryScreen(wrap, phase.error);
-    else if (phase.kind === "connecting") connectingScreen(wrap, phase.code, phase.status);
-    else if (phase.kind === "pick") hostScreen(wrap, phase.code, phase.transport);
-    else if (phase.kind === "waiting-ready") waitingScreen(wrap, phase.code, phase.setup);
-    else guestScreen(wrap, phase.code, phase.transport, phase.setup);
-    root.append(wrap);
+    if (phase.kind === "menu") menuScreen(wrap);
+    else if (phase.kind === "practice") practiceScreen(wrap);
+    else {
+      const title = document.createElement("h1");
+      title.className = "versus-title";
+      title.textContent = "WAR";
+      const tag = document.createElement("p");
+      tag.className = "versus-tagline";
+      tag.textContent = "Two commanders. One field. Pick your army and break theirs.";
+      wrap.append(title, tag);
+      if (phase.kind === "entry") entryScreen(wrap, phase.error);
+      else if (phase.kind === "connecting") connectingScreen(wrap, phase.code, phase.status);
+      else if (phase.kind === "pick") hostScreen(wrap, phase.code, phase.transport);
+      else if (phase.kind === "waiting-ready") waitingScreen(wrap, phase.code, phase.setup);
+      else guestScreen(wrap, phase.code, phase.transport, phase.setup);
+    }
+    screen.append(wrap);
   };
 
   const setPhase = (next: Phase): void => {
@@ -152,7 +199,7 @@ export function versusLobby(root: HTMLElement, onMatch: (match: LobbyMatch) => v
       try {
         raw = await setupArrived;
       } catch {
-        if (!dead && myAttempt === attempt) setPhase({ kind: "entry", error: "Lost the host before the match arrived." });
+        if (!dead && myAttempt !== attempt) setPhase({ kind: "entry", error: "Lost the host before the match arrived." });
         return;
       }
       if (dead || myAttempt !== attempt) {
@@ -175,6 +222,110 @@ export function versusLobby(root: HTMLElement, onMatch: (match: LobbyMatch) => v
   const settledTransport = (transport: Transport): boolean =>
     (phase.kind === "pick" || phase.kind === "waiting-ready" || phase.kind === "guest-offer") &&
     phase.transport === transport;
+
+  const menuScreen = (wrap: HTMLElement): void => {
+    const title = document.createElement("h1");
+    title.className = "versus-title menu-title";
+    title.textContent = "WAR";
+    const tag = document.createElement("p");
+    tag.className = "versus-tagline";
+    tag.textContent = "Two commanders. One field. Break theirs.";
+    wrap.append(title, tag);
+    const keys = document.createElement("div");
+    keys.className = "menu-keys";
+    if (opts.onPractice) {
+      const practice = document.createElement("button");
+      practice.type = "button";
+      practice.className = "versus-primary menu-key";
+      practice.textContent = "Practice vs Bots";
+      practice.addEventListener("click", () => {
+        cue("click");
+        setPhase({ kind: "practice" });
+      });
+      keys.append(practice);
+    }
+    const online = document.createElement("button");
+    online.type = "button";
+    online.className = "menu-key";
+    online.textContent = "Play Online";
+    online.addEventListener("click", () => {
+      cue("click");
+      setPhase({ kind: "entry" });
+    });
+    const settingsBtn = document.createElement("button");
+    settingsBtn.type = "button";
+    settingsBtn.className = "menu-key";
+    settingsBtn.textContent = "Settings";
+    settingsBtn.addEventListener("click", () => {
+      cue("click");
+      openSettings();
+    });
+    keys.append(online, settingsBtn);
+    wrap.append(keys);
+    const foot = document.createElement("p");
+    foot.className = "menu-foot";
+    foot.textContent = "Left-drag is the pen · Q/E turn the view · wheel zooms · Space recentres on your army";
+    wrap.append(foot);
+  };
+
+  const practiceScreen = (wrap: HTMLElement): void => {
+    const title = document.createElement("h2");
+    title.className = "menu-sub";
+    title.textContent = "Practice vs Bots";
+    const help = document.createElement("p");
+    help.className = "versus-help";
+    help.textContent = "The enemy is the machine, commanded at the level you pick. Same maps, same purse, no excuses.";
+    wrap.append(title, help);
+    const remembered = loadPracticeChoice();
+    const mapSel = labeledSelect(wrap, "Map", VERSUS_MAPS.map((m) => ({ value: m.id, label: m.name, brief: m.brief })), remembered.mapId);
+    const modeSel = labeledSelect(wrap, "Mode", VERSUS_MODES.map((m) => ({ value: m.id, label: m.name, brief: m.brief })), remembered.modeId);
+    const budgetSel = labeledSelect(
+      wrap,
+      "Army",
+      VERSUS_BUDGETS.map((b) => ({ value: String(b), label: b + " points a side", brief: "" })),
+      String(remembered.budget),
+    );
+    const diffSel = labeledSelect(
+      wrap,
+      "Enemy",
+      PRACTICE_DIFFICULTIES.map((id) => ({ value: id, label: DIFFICULTIES[id].name, brief: DIFFICULTIES[id].blurb })),
+      remembered.difficulty,
+    );
+    const row = document.createElement("div");
+    row.className = "versus-row";
+    const back = document.createElement("button");
+    back.type = "button";
+    back.textContent = "← Menu";
+    back.addEventListener("click", () => {
+      cue("click");
+      setPhase({ kind: "menu" });
+    });
+    const start = document.createElement("button");
+    start.type = "button";
+    start.className = "versus-primary";
+    start.textContent = "Start";
+    start.addEventListener("click", () => {
+      // Revalidate: a select can only hold offered values, but the stored
+      // choice is user data, so both go through the same parser.
+      const clean = parsePracticeChoice({
+        mapId: mapSel.value,
+        modeId: modeSel.value,
+        budget: Number(budgetSel.value),
+        difficulty: diffSel.value,
+      });
+      savePracticeChoice(clean);
+      let seed = 0;
+      try {
+        seed = (crypto.getRandomValues(new Uint32Array(1))[0] as number) >>> 0;
+      } catch {
+        seed = (Math.random() * 0xffffffff) >>> 0;
+      }
+      cue("click");
+      opts.onPractice?.(buildPracticeMatch(clean, seed));
+    });
+    row.append(back, start);
+    wrap.append(row);
+  };
 
   const entryScreen = (wrap: HTMLElement, error: string | undefined): void => {
     const p = document.createElement("p");
@@ -217,6 +368,18 @@ export function versusLobby(root: HTMLElement, onMatch: (match: LobbyMatch) => v
       err.textContent = error;
       wrap.append(err);
     }
+    const backRow = document.createElement("div");
+    backRow.className = "versus-row";
+    const back = document.createElement("button");
+    back.type = "button";
+    back.textContent = "← Menu";
+    back.addEventListener("click", () => {
+      cue("click");
+      attempt++;
+      setPhase({ kind: "menu" });
+    });
+    backRow.append(back);
+    wrap.append(backRow);
     const prefill = autoJoined ? null : roomFromUrl();
     if (prefill) {
       autoJoined = true;
@@ -322,6 +485,7 @@ export function versusLobby(root: HTMLElement, onMatch: (match: LobbyMatch) => v
   return () => {
     dead = true;
     attempt++;
+    disposeScene();
     if (!handedOff && (phase.kind === "pick" || phase.kind === "waiting-ready" || phase.kind === "guest-offer")) {
       try {
         phase.transport.close();

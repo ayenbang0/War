@@ -1,0 +1,137 @@
+/*
+ * Main menu: the title, the three big keys, the practice form.
+ *
+ * The look reuses the versus parchment slabs and chunky keys
+ * (src/ui/versus.css): this file only adds the menu's own pieces — the
+ * extruded block-letter title, the key column, the diorama layer behind it
+ * all. Sizes follow the game's one policy: rem, no text under 1rem.
+ */
+
+/* -- the diorama behind the menu ---------------------------------------- */
+
+.menu-scene-host {
+  position: fixed;
+  inset: 0;
+  overflow: hidden;
+  background-color: var(--vx-night);
+}
+
+.menu-scene-host canvas.menu-diorama {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+
+.menu-screen {
+  position: relative;
+  z-index: 1;
+  min-height: 100%;
+  display: flex;
+  justify-content: flex-start;
+  align-items: center;
+  /* The field fills the right of the window; the panel owns the left. */
+  padding: 2rem clamp(1rem, 7vw, 7rem);
+  box-sizing: border-box;
+  pointer-events: none;
+}
+
+.menu-screen .versus-lobby {
+  pointer-events: auto;
+  width: 100%;
+  max-width: 28rem;
+  margin: 0;
+}
+
+/* -- the block-letter title ---------------------------------------------- */
+
+.menu-title {
+  font-size: 6.5rem;
+  line-height: 1;
+  margin: 0 0 0.25rem;
+  letter-spacing: 0.12em;
+  color: var(--vx-gold);
+  /* Extruded block letters: a hard offset side like the voxel slabs. */
+  text-shadow:
+    1px 1px 0 #7a5a12,
+    2px 2px 0 #7a5a12,
+    3px 3px 0 #6b4e0e,
+    4px 4px 0 #6b4e0e,
+    5px 5px 0 #4a3608,
+    6px 6px 0 #4a3608,
+    8px 8px 0 rgba(0, 0, 0, 0.45);
+}
+
+/* -- the practice form ------------------------------------------------------ */
+
+.menu-screen .versus-field {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 0.3rem;
+  max-width: 100%;
+}
+
+.menu-screen .versus-field select {
+  max-width: 100%;
+}
+
+/* -- the three big keys --------------------------------------------------- */
+
+.menu-keys {
+  display: flex;
+  flex-direction: column;
+  gap: 0.9rem;
+  margin: 1.5rem 0;
+}
+
+.menu-screen .menu-key {
+  font-size: 1.4rem;
+  padding: 1rem 1.2rem;
+}
+
+.menu-sub {
+  font-size: 2rem;
+  margin: 0 0 0.5rem;
+  color: var(--vx-ink);
+}
+
+.menu-foot {
+  margin-top: 1.5rem;
+  font-size: 1rem;
+  color: var(--vx-ink-2);
+}
+
+/* Narrow windows: the field sits low, the panel on top of it. */
+@media (max-aspect-ratio: 5/4), (max-width: 40rem) {
+  .menu-screen {
+    align-items: flex-start;
+    justify-content: center;
+    padding-top: 1.5rem;
+  }
+
+  .menu-screen .versus-lobby {
+    margin: 0 auto;
+  }
+
+  .menu-title {
+    font-size: 4rem;
+  }
+
+  .menu-keys {
+    margin: 1rem 0;
+    gap: 0.6rem;
+  }
+
+  .menu-screen .menu-key {
+    font-size: 1.2rem;
+    padding: 0.7rem 1rem;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .menu-title {
+    text-shadow: 3px 3px 0 #4a3608;
+  }
+}
