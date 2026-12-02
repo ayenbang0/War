@@ -98,16 +98,22 @@ type Baked = { canvas: HTMLCanvasElement | OffscreenCanvas; ox: number; oy: numb
 /** Pixel-per-world-unit steps chunks are baked at; the nearest step at or above the view is used. */
 const SCALES = [0.3, 0.45, 0.7, 1.0, 1.5, 2.2];
 const MAX_CHUNKS = 64;
+/**
+ * A chunk canvas is width x height x 4 bytes, and at the closest zoom step one
+ * is ~10 MB, so the count alone would let the cache grow past half a gigabyte.
+ */
+const MAX_CHUNK_BYTES = 160 * 1024 * 1024;
 
+/** A DOM canvas wherever there is a document (OffscreenCanvas sources are ~200x slower to drawImage from); Offscreen only headless. */
 export function newCanvas(w: number, h: number): { canvas: HTMLCanvasElement | OffscreenCanvas; ctx: CanvasRenderingContext2D } {
-  if (typeof OffscreenCanvas !== "undefined") {
-    const canvas = new OffscreenCanvas(w, h);
-    return { canvas, ctx: canvas.getContext("2d") as unknown as CanvasRenderingContext2D };
+  if (typeof document !== "undefined") {
+    const canvas = document.createElement("canvas");
+    canvas.width = w;
+    canvas.height = h;
+    return { canvas, ctx: canvas.getContext("2d") as CanvasRenderingContext2D };
   }
-  const canvas = document.createElement("canvas");
-  canvas.width = w;
-  canvas.height = h;
-  return { canvas, ctx: canvas.getContext("2d") as CanvasRenderingContext2D };
+  const canvas = new OffscreenCanvas(w, h);
+  return { canvas, ctx: canvas.getContext("2d") as unknown as CanvasRenderingContext2D };
 }
 
 /** Quarter-turn rotation of tile offsets about the origin, matching IsoCamera. */
@@ -128,6 +134,7 @@ export class TerrainVoxels {
   private readonly cw: number;
   private readonly ch: number;
   private lastRevision = -1;
+  private chunkBytes = 0;
 
   constructor(grid: TerrainGrid) {
     this.grid = grid;
@@ -225,10 +232,16 @@ export class TerrainVoxels {
       this.baked.set(key, b);
       return b;
     }
+    if (b) this.chunkBytes -= b.canvas.width * b.canvas.height * 4;
     b = this.bake(cx, cy, quarter, scale, rev);
+    this.baked.delete(key);
     this.baked.set(key, b);
-    while (this.baked.size > MAX_CHUNKS) {
+    this.chunkBytes += b.canvas.width * b.canvas.height * 4;
+    // Evict least-recently-used, never the chunk just baked.
+    while ((this.baked.size > MAX_CHUNKS || this.chunkBytes > MAX_CHUNK_BYTES) && this.baked.size > 1) {
       const oldest = this.baked.keys().next().value as string;
+      const gone = this.baked.get(oldest) as Baked;
+      this.chunkBytes -= gone.canvas.width * gone.canvas.height * 4;
       this.baked.delete(oldest);
     }
     return b;
