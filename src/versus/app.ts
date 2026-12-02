@@ -15,8 +15,12 @@
  * battle starts -- so a quick opponent's list is never missed.
  */
 
-import { VersusBattle, type VersusBattleHooks, type VersusEnv } from "../app/versus-battle.ts";
+import { VersusBattle, type VersusBattleHooks, type VersusBattleOpts, type VersusEnv } from "../app/versus-battle.ts";
+import { mountSettingsButton } from "../ui/settings-panel.ts";
 import { versusLobby, type LobbyMatch } from "../ui/versus-lobby.ts";
+import { DIFFICULTIES, type DifficultyId } from "../content/difficulty.ts";
+import type { PracticeMatch } from "../content/practice.ts";
+import { createPracticeLink, type PracticeLink } from "./practice.ts";
 import {
   VERSUS_MAPS,
   VERSUS_MODES,
@@ -54,16 +58,16 @@ export type VersusAppDeps = {
   readonly picker: typeof mountPicker;
   readonly battle: (
     env: VersusEnv, transport: Transport, setup: VersusSetup, armies: readonly [ArmyList, ArmyList],
-    root: HTMLElement, hooks: VersusBattleHooks,
+    root: HTMLElement, hooks: VersusBattleHooks, opts?: VersusBattleOpts,
   ) => VersusBattleLike;
 };
 
 const DEFAULT_DEPS: VersusAppDeps = {
   lobby: versusLobby,
   picker: mountPicker,
-  battle: (env, transport, setup, armies, root, hooks) => new VersusBattle(env, transport, setup, armies, root, hooks),
+  battle: (env, transport, setup, armies, root, hooks, opts) =>
+    new VersusBattle(env, transport, setup, armies, root, hooks, opts),
 };
-
 /** Map, mode and purse, in words. */
 export function describeVersusSetup(setup: VersusSetup): string {
   const map = VERSUS_MAPS.find((m) => m.id === setup.mapId)?.name ?? setup.mapId;
@@ -96,12 +100,16 @@ export function startVersusApp(env: VersusAppEnv, deps: VersusAppDeps = DEFAULT_
   doc.body.append(chrome);
 
   let stage: Stage = "lobby";
+  // The settings gear lives as long as the versus screen does.
+  const unmountSettings = mountSettingsButton(doc.body);
   let gone = false;
   let disposeLobby: (() => void) | null = null;
   let firstLobby = true;
 
   // -- one match link (transport) at a time --------------------------------
   let transport: Transport | null = null;
+  /** Practice: the bot link and the machine's presentation. Null online. */
+  let practice: { difficulty: DifficultyId; name: string; link: PracticeLink } | null = null;
   let unsubs: Unsubscribe[] = [];
   /** The setup the current (or last) match was built from. */
   let setup: VersusSetup | null = null;
@@ -131,7 +139,9 @@ export function startVersusApp(env: VersusAppEnv, deps: VersusAppDeps = DEFAULT_
     home.replaceChildren();
     const autoJoin = firstLobby && !notice;
     firstLobby = false;
-    disposeLobby = deps.lobby(home, (match: LobbyMatch) => beginMatch(match), { notice, autoJoin });
+    disposeLobby = deps.lobby(home, (match: LobbyMatch) => beginMatch(match), {
+      notice, autoJoin, onPractice: (m: PracticeMatch) => beginPractice(m),
+    });
   };
 
   /** Drop the link and everything on it, and go back to the room code. */
@@ -156,6 +166,10 @@ export function startVersusApp(env: VersusAppEnv, deps: VersusAppDeps = DEFAULT_
     listening.clear();
     myArmies.clear();
     lastArmy = null;
+    // Stop the bot first: its sessions detach before the link closes, so no
+    // "opponent left" chrome can fire for a peer that never leaves.
+    practice?.link.dispose();
+    practice = null;
     try {
       t?.close();
     } catch {
@@ -172,7 +186,39 @@ export function startVersusApp(env: VersusAppEnv, deps: VersusAppDeps = DEFAULT_
     dropLink();
     transport = match.transport;
     setup = validateVersusSetup(match.setup);
+    attachTransport();
+  };
+
+  /**
+   * Practice: open a bot link and run the match on it exactly like an online
+   * one -- same picker, deployment, battle, result and rematch path. The
+   * human is always the host (seat 0); the bot answers on the other end.
+   */
+  const beginPractice = (match: PracticeMatch): void => {
+    if (gone) return;
+    disposeLobby?.();
+    disposeLobby = null;
+    dropLink();
+    const validated = validateVersusSetup(match.setup);
+    if (!Object.prototype.hasOwnProperty.call(DIFFICULTIES, match.difficulty)) {
+      showLobby("That practice difficulty is unknown. Pick another.");
+      return;
+    }
+    practice = {
+      difficulty: match.difficulty,
+      name: DIFFICULTIES[match.difficulty].name,
+      link: createPracticeLink(validated, { difficulty: match.difficulty }),
+    };
+    transport = practice.link.human;
+    setup = validated;
+    attachTransport();
+  };
+
+  /** Subscribe the match-level protocol on the current transport and pick. */
+  const attachTransport = (): void => {
+    const agreed = setup;
     const t = transport;
+    if (!agreed || !t) return;
     unsubs.push(
       t.onMessage((msg) => {
         if (t !== transport || msg.t !== "setup" || isHost(t)) return;
@@ -183,7 +229,7 @@ export function startVersusApp(env: VersusAppEnv, deps: VersusAppDeps = DEFAULT_
         onPeerGone();
       }),
     );
-    enterPicking(setup, setup.round ?? 0);
+    enterPicking(agreed, agreed.round ?? 0);
   };
 
   /** Listen for the opponent's list for a round, once. Safe to call early. */
@@ -197,7 +243,9 @@ export function startVersusApp(env: VersusAppEnv, deps: VersusAppDeps = DEFAULT_
         theirArmies.set(round, raw);
         // Our opponent picked for the next match while we are still on the result.
         if (stage === "battle" && battle?.over && setup && round === (setup.round ?? 0) + 1) {
-          battle.setResultNote("Your opponent wants a rematch and has picked an army.");
+          battle.setResultNote(practice
+            ? "The machine commander wants a rematch and has picked an army."
+            : "Your opponent wants a rematch and has picked an army.");
         }
         tryStart();
       },
@@ -317,7 +365,7 @@ export function startVersusApp(env: VersusAppEnv, deps: VersusAppDeps = DEFAULT_
     const mine = myArmies.get(round);
     if (!mine) return;
     if (!theirArmies.has(round)) {
-      picker.setStatus("Waiting for your opponent to pick…");
+      picker.setStatus(practice ? "The machine commander is mustering its companies…" : "Waiting for your opponent to pick…");
       return;
     }
     let theirs: ArmyList;
@@ -351,7 +399,7 @@ export function startVersusApp(env: VersusAppEnv, deps: VersusAppDeps = DEFAULT_
           battle = null;
           backToLobby();
         },
-      });
+      }, practice ? { difficulty: practice.difficulty, aiPlayers: [1], practiceName: practice.name } : undefined);
       battle.start();
     } catch (err) {
       console.error("versus: could not open the battle:", err);
@@ -396,5 +444,6 @@ export function startVersusApp(env: VersusAppEnv, deps: VersusAppDeps = DEFAULT_
     battle?.dispose();
     dropLink();
     chrome.parentNode?.removeChild(chrome);
+    unmountSettings();
   };
 }

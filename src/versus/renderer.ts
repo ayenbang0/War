@@ -79,11 +79,15 @@ export class VoxelRenderer {
   readonly terrain: TerrainVoxels;
   readonly props: PropField;
   readonly viewer: number;
+  /** Presentation switches from src/settings.ts. The sim still steps the
+  effects underneath; false just does not draw them. */
+  effects = true;
+  /** Soft ground shadows under men and props. False skips the shadow pass. */
+  shadows = true;
   private readonly ctx: CanvasRenderingContext2D;
   /** The story renderer, kept for its perception and its ability overlays. */
   private readonly legacy: Renderer;
   private proj: GroundProj | null = null;
-
   private strikeUntil: Float64Array;
   private readonly lastSeen = new Map<number, Sighting>();
   private shots: Shot[] = [];
@@ -214,13 +218,11 @@ export class VoxelRenderer {
     const viewer = this.viewer;
     const proj = this.ground(cam);
     this.perception.refresh(world, clock * 1000);
-
     const sky = ctx.createLinearGradient(0, 0, 0, cam.viewH);
     sky.addColorStop(0, SKY_TOP);
     sky.addColorStop(1, SKY_BOTTOM);
     ctx.fillStyle = sky;
     ctx.fillRect(0, 0, cam.viewW, cam.viewH);
-
     this.terrain.draw(ctx, cam);
     this.drawFog(world, cam);
     this.drawControlPoints(world, proj);
@@ -584,7 +586,7 @@ export class VoxelRenderer {
     const viewerBit = this.viewer === 0 ? 1 : 2;
     const stands = this.stands;
     stands.length = 0;
-    const shadows = new Path2D();
+    const shadows = this.shadows ? new Path2D() : null;
     const reduced = motion.reduced;
 
     for (let id = 0; id < s.count; id++) {
@@ -613,17 +615,22 @@ export class VoxelRenderer {
       const z = this.heightAt(x, y);
       const p = cam.project(x, y, z);
       const sp = spriteFor(type, pose, dirFor(facing - cam.yaw), own, bucket);
-      // A shadow under every man lifts him off the ground.
-      const r = (MOUNTED.has(type) ? 7 : 3.6) * a * 1.4;
-      shadows.moveTo(p.sx + r, p.sy);
-      shadows.ellipse(p.sx, p.sy, r, r / 2, 0, 0, Math.PI * 2);
+      // A shadow under every man lifts him off the ground. Skipped outright
+      // when shadows are off: no path built, no fill issued.
+      if (shadows) {
+        const r = (MOUNTED.has(type) ? 7 : 3.6) * a * 1.4;
+        shadows.moveTo(p.sx + r, p.sy);
+        shadows.ellipse(p.sx, p.sy, r, r / 2, 0, 0, Math.PI * 2);
+      }
       stands.push({
         d: cam.depth(x, y, z), sx: p.sx, sy: p.sy, img: sp.canvas as CanvasImageSource,
         w: sp.canvas.width, h: sp.canvas.height, ox: sp.ox, oy: sp.oy, s: sc, alpha: 1,
       });
     }
-    ctx.fillStyle = "rgba(20, 16, 10, 0.24)";
-    ctx.fill(shadows);
+    if (shadows) {
+      ctx.fillStyle = "rgba(20, 16, 10, 0.24)";
+      ctx.fill(shadows);
+    }
 
     this.props.sync();
     this.props.forEachIn(b.x0, b.y0, b.x1, b.y1, (prop) => {
@@ -666,15 +673,18 @@ export class VoxelRenderer {
     const ctx = this.ctx;
     const a = proj.k;
     ctx.save();
-    // Dust first: it is on the ground.
-    this.puffs = this.puffs.filter((d) => now - d.born < 1.1);
-    for (const d of this.puffs) {
-      const t = (now - d.born) / 1.1;
-      const [sx, sy] = proj.above(d.x, d.y, t * 10);
-      const size = Math.max(2, d.r * a * (0.6 + t));
-      ctx.globalAlpha = 0.32 * (1 - t);
-      ctx.fillStyle = "#cdb892";
-      ctx.fillRect(Math.round(sx - size / 2), Math.round(sy - size / 2), Math.round(size), Math.round(size));
+    // Dust first: it is on the ground. Garnish only: skipped when effects
+    // are off (the sim still steps; arrows below still draw).
+    if (this.effects) {
+      this.puffs = this.puffs.filter((d) => now - d.born < 1.1);
+      for (const d of this.puffs) {
+        const t = (now - d.born) / 1.1;
+        const [sx, sy] = proj.above(d.x, d.y, t * 10);
+        const size = Math.max(2, d.r * a * (0.6 + t));
+        ctx.globalAlpha = 0.32 * (1 - t);
+        ctx.fillStyle = "#cdb892";
+        ctx.fillRect(Math.round(sx - size / 2), Math.round(sy - size / 2), Math.round(size), Math.round(size));
+      }
     }
     // Arrows, bolts and stones on their arcs.
     this.shots = this.shots.filter((s) => now - s.born < s.flight);
@@ -711,33 +721,39 @@ export class VoxelRenderer {
         ctx.fillRect(Math.round(tail.sx - 1), Math.round(tail.sy - 1), 2, 2);
       }
     }
-    // Sparks and chips: tiny voxels that fly up and fall.
-    this.bits = this.bits.filter((b) => now - b.born < b.life);
-    for (const b of this.bits) {
-      const t = now - b.born;
-      if (t < 0) continue;
-      const z = Math.max(0, b.z + b.vz * t - 260 * t * t);
-      const p = cam.project(b.x + b.vx * t * 0.4, b.y + b.vy * t * 0.4, this.heightAt(b.x, b.y) + (z - this.heightAt(b.x, b.y)));
-      const size = Math.max(1.5, b.size * a * 1.6);
-      ctx.globalAlpha = 1 - t / b.life;
-      ctx.fillStyle = b.colour;
-      ctx.fillRect(Math.round(p.sx - size / 2), Math.round(p.sy - size / 2), Math.round(size), Math.round(size));
+    // Sparks and chips: tiny voxels that fly up and fall. Garnish: skipped
+    // when effects are off.
+    if (this.effects) {
+      this.bits = this.bits.filter((b) => now - b.born < b.life);
+      for (const b of this.bits) {
+        const t = now - b.born;
+        if (t < 0) continue;
+        const z = Math.max(0, b.z + b.vz * t - 260 * t * t);
+        const p = cam.project(b.x + b.vx * t * 0.4, b.y + b.vy * t * 0.4, this.heightAt(b.x, b.y) + (z - this.heightAt(b.x, b.y)));
+        const size = Math.max(1.5, b.size * a * 1.6);
+        ctx.globalAlpha = 1 - t / b.life;
+        ctx.fillStyle = b.colour;
+        ctx.fillRect(Math.round(p.sx - size / 2), Math.round(p.sy - size / 2), Math.round(size), Math.round(size));
+      }
     }
-    // Flashes: a ring spreading on the ground.
-    this.flashes = this.flashes.filter((f) => now - f.born < 0.7);
-    for (const f of this.flashes) {
-      const t = (now - f.born) / 0.7;
-      if (t < 0) continue;
-      ctx.globalAlpha = (1 - t) * (f.kind === "kill" ? 0.5 : 0.85);
-      ctx.strokeStyle = f.kind === "kill" ? "#b8322a" : f.kind === "break" ? "#fff3c4" : colorFor(f.player, this.viewer);
-      ctx.lineWidth = f.kind === "break" ? 3 : 2;
-      ctx.beginPath();
-      proj.ring(ctx, f.x, f.y, (f.kind === "kill" ? 6 : f.kind === "break" ? 40 : 28) * (0.4 + t));
-      ctx.stroke();
-      if (f.kind === "break" && t < 0.6) {
-        const [sx, sy] = proj.above(f.x, f.y, 30);
-        ctx.globalAlpha = 1 - t;
-        label(ctx, "BROKEN", sx, sy, colorFor(f.player, this.viewer));
+    // Flashes: a ring spreading on the ground. Garnish: skipped when
+    // effects are off.
+    if (this.effects) {
+      this.flashes = this.flashes.filter((f) => now - f.born < 0.7);
+      for (const f of this.flashes) {
+        const t = (now - f.born) / 0.7;
+        if (t < 0) continue;
+        ctx.globalAlpha = (1 - t) * (f.kind === "kill" ? 0.5 : 0.85);
+        ctx.strokeStyle = f.kind === "kill" ? "#b8322a" : f.kind === "break" ? "#fff3c4" : colorFor(f.player, this.viewer);
+        ctx.lineWidth = f.kind === "break" ? 3 : 2;
+        ctx.beginPath();
+        proj.ring(ctx, f.x, f.y, (f.kind === "kill" ? 6 : f.kind === "break" ? 40 : 28) * (0.4 + t));
+        ctx.stroke();
+        if (f.kind === "break" && t < 0.6) {
+          const [sx, sy] = proj.above(f.x, f.y, 30);
+          ctx.globalAlpha = 1 - t;
+          label(ctx, "BROKEN", sx, sy, colorFor(f.player, this.viewer));
+        }
       }
     }
     ctx.restore();

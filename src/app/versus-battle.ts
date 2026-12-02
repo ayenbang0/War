@@ -27,6 +27,7 @@ import { battleWorld, type BattleConfig } from "./battle-config.ts";
 import type { World } from "../sim/world.ts";
 import type { ArmyList } from "../content/army.ts";
 import type { FieldedSquad } from "../sim/layers.ts";
+import { DIFFICULTIES, type DifficultyId } from "../content/difficulty.ts";
 import { COMMANDERS } from "../content/commanders.ts";
 import { versusLevel, validateVersusSetup, validateVersusArmy, type VersusSetup } from "../content/versus.ts";
 import type { OrderBody } from "../sim/orders.ts";
@@ -54,30 +55,56 @@ export type VersusBattleHooks = {
 };
 
 /**
+ * Practice knobs, shared by the live battle and the headless bot so both
+ * worlds are built identically. Absent everything: the online game (no
+ * machine commander, captain tuning as before).
+ */
+export type VersusBattleOpts = {
+  /** Machine-commander tuning both worlds run with. Default "captain". */
+  readonly difficulty?: DifficultyId;
+  /** Which seats the machine commands in both worlds. Default []. */
+  readonly aiPlayers?: readonly number[];
+  /** Set for practice: chrome talks about the machine, never "opponent". */
+  readonly practiceName?: string | null;
+};
+
+/**
  * The battle a VersusSetup and the two picked armies describe. Both peers
  * derive it identically: same level (host seed, mode victory), player 0's
  * army then player 1's (each with the abilities it bought), no machine
  * commander on either side. Both lists are validated against the budget again
  * here, so no path can build a world from an illegal list.
  */
-export function versusConfig(setup: VersusSetup, armies: readonly [ArmyList, ArmyList]): BattleConfig {
+export function versusConfig(
+  setup: VersusSetup,
+  armies: readonly [ArmyList, ArmyList],
+  opts: { difficulty?: DifficultyId } = {},
+): BattleConfig {
   const validated = validateVersusSetup(setup);
   const a = validateVersusArmy(armies[0], validated.budget);
   const b = validateVersusArmy(armies[1], validated.budget);
+  const difficulty = opts.difficulty ?? "captain";
+  if (!Object.prototype.hasOwnProperty.call(DIFFICULTIES, difficulty)) {
+    throw new Error("versus: unknown difficulty " + String(difficulty));
+  }
   return {
     mode: "battle",
     level: versusLevel(validated),
     armies: [a, b],
     commander: COMMANDERS.badger,
-    difficulty: "captain",
+    difficulty,
     abilities: [a.abilities ?? [], b.abilities ?? []],
   };
 }
 
 /** The same battle, with the world built headless (tests; the live layer builds its own). */
-export function versusBattleWorld(setup: VersusSetup, armies: readonly [ArmyList, ArmyList]): VersusBuilt {
-  const config = versusConfig(setup, armies);
-  const built = battleWorld(config, { aiPlayers: [] });
+export function versusBattleWorld(
+  setup: VersusSetup,
+  armies: readonly [ArmyList, ArmyList],
+  opts: VersusBattleOpts = {},
+): VersusBuilt {
+  const config = versusConfig(setup, armies, { difficulty: opts.difficulty });
+  const built = battleWorld(config, { aiPlayers: opts.aiPlayers ?? [] });
   return { config, world: built.world, fielded: built.fielded };
 }
 
@@ -98,6 +125,12 @@ export class VersusBattle {
   private readonly armies: readonly [ArmyList, ArmyList];
   private readonly root: HTMLElement;
   private readonly hooks: VersusBattleHooks;
+  /** Machine seats in the built world; the bot builds its world with the same list. */
+  private readonly aiPlayers: readonly number[];
+  /** Difficulty both worlds run the machine at. */
+  private readonly difficulty: DifficultyId;
+  /** Set for practice: chrome talks about the machine, never "opponent". Null online. */
+  private readonly practiceName: string | null;
 
   private phase: Phase = "deploying";
   private layer: VersusView | null = null;
@@ -124,6 +157,8 @@ export class VersusBattle {
   /**
    * `armies` is player 0's then player 1's (host first). The controller has
    * already exchanged and validated them; the epoch is `setup.round`.
+   * `opts` carries practice: the difficulty and machine seats both worlds
+   * are built with, and the name the chrome shows. Absent: the online game.
    */
   constructor(
     env: VersusEnv,
@@ -132,6 +167,7 @@ export class VersusBattle {
     armies: readonly [ArmyList, ArmyList],
     root: HTMLElement,
     hooks: VersusBattleHooks,
+    opts: VersusBattleOpts = {},
   ) {
     this.env = env;
     this.transport = transport;
@@ -139,6 +175,9 @@ export class VersusBattle {
     this.armies = armies;
     this.root = root;
     this.hooks = hooks;
+    this.aiPlayers = opts.aiPlayers ?? [];
+    this.difficulty = opts.difficulty ?? "captain";
+    this.practiceName = opts.practiceName ?? null;
     this.epoch = this.setup.round ?? 0;
     this.player = isHost(transport) ? 0 : 1;
     this.detachKeys = this.attachKeys();
@@ -148,7 +187,7 @@ export class VersusBattle {
   start(): void {
     this.phase = "deploying";
     this.staged = [];
-    const config = versusConfig(this.setup, this.armies);
+    const config = versusConfig(this.setup, this.armies, { difficulty: this.difficulty });
     const player = this.player;
     const net: VersusNet = {
       emit: (body) => {
@@ -181,7 +220,7 @@ export class VersusBattle {
         requestLeave: () => this.confirmLeave(),
         simHeld: () => this.modal !== null,
       },
-      { player, net },
+      { player, net, aiPlayers: this.aiPlayers },
     );
     // The layer builds the world it renders; the session must drive that same object.
     this.deployment = new DeploymentSession(this.transport, this.layer.world, {
@@ -309,7 +348,9 @@ export class VersusBattle {
     const d = this.deployment;
     const staged = this.staged.length;
     const me = d.ready ? "you are ready" : "set out your companies";
-    const foe = d.canStart() ? "opponent ready" : "waiting for opponent";
+    const foe = this.practiceName !== null
+      ? d.canStart() ? "machine ready" : "waiting for the machine"
+      : d.canStart() ? "opponent ready" : "waiting for opponent";
     this.deployState.textContent = me + " — " + staged + " staged — " + foe + " (Enter also readies)";
   }
 
@@ -369,12 +410,17 @@ export class VersusBattle {
     }
   }
 
-  /** The link's state for the HUD, while it is down and being mended. */
+  /**
+   * A line for the HUD about the match: practice names the machine, online
+   * stays silent unless the link is down and being mended.
+   */
   private linkStatus(): string | null {
     const s = this.session ?? this.deployment;
-    if (!s || !s.reconnecting) return null;
-    const left = s.reconnectSecondsLeft;
-    return "connection lost - reconnecting" + (left !== null ? " (" + left + "s)" : "");
+    if (s && s.reconnecting) {
+      const left = s.reconnectSecondsLeft;
+      return "connection lost - reconnecting" + (left !== null ? " (" + left + "s)" : "");
+    }
+    return this.practiceName !== null ? "Practice vs " + this.practiceName : null;
   }
 
 
@@ -510,7 +556,7 @@ export class VersusBattle {
       h.textContent = "LEAVE MATCH?";
       const p = doc.createElement("p");
       p.className = "versus-detail";
-      p.textContent = "Leaving ends the match for both players.";
+      p.textContent = this.practiceName !== null ? "Leaving ends the practice match." : "Leaving ends the match for both players.";
       const row = doc.createElement("div");
       row.className = "versus-row";
       const stay = doc.createElement("button");

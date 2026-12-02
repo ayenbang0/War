@@ -14,6 +14,7 @@
  *     own army towards the enemy.
  */
 
+import { onSettings, settings } from "../settings.ts";
 import { cue } from "../audio/sound.ts";
 import { TICK_DT, TICK_RATE, type World } from "../sim/world.ts";
 import type { Outcome } from "../sim/victory.ts";
@@ -93,6 +94,7 @@ export class VersusView {
 
   private raf = 0;
   private last = 0;
+  private lastDraw = 0;
   private accumulator = 0;
   private fps = 0;
   private hudTimer = 0;
@@ -102,17 +104,19 @@ export class VersusView {
   private lastBreakAt = 0;
   private breaksSeen = 0;
   private ticker: Ticker | null = null;
+  private unSettings: () => void = () => {};
   private unwatchMotion: () => void = () => {};
   private turnNote = "";
   private turnNoteAt = 0;
 
-  constructor(config: BattleConfig, env: VersusViewEnv, hooks: VersusViewHooks, opts: { player: number; net: VersusNet }) {
+  constructor(config: BattleConfig, env: VersusViewEnv, hooks: VersusViewHooks, opts: { player: number; net: VersusNet; aiPlayers?: readonly number[] }) {
     this.config = config;
     this.env = env;
     this.hooks = hooks;
     this.player = opts.player;
     this.net = opts.net;
-    const built = battleWorld(config, { aiPlayers: [] });
+    // Practice seats the machine here; online both seats are human. The bot peer builds with the same list.
+    const built = battleWorld(config, { aiPlayers: opts.aiPlayers ?? [] });
     this.world = built.world;
     this.fielded = built.fielded;
     this.abilityKeys = distinctAbilities(config.abilities[this.player]);
@@ -157,7 +161,8 @@ export class VersusView {
     this.phase = "live";
     this.env.win.addEventListener("resize", this.resize);
     this.env.win.document.addEventListener("visibilitychange", this.onVisibility);
-    this.resize();
+    this.unSettings = onSettings(() => this.applyDisplaySettings());
+    this.applyDisplaySettings();
     this.frameOwnArmy();
     this.unwatchMotion = watchReducedMotion(this.env.win);
     this.pen.setEnabled(true);
@@ -175,6 +180,8 @@ export class VersusView {
     this.env.win.cancelAnimationFrame(this.raf);
     this.env.win.removeEventListener("resize", this.resize);
     this.env.win.document.removeEventListener("visibilitychange", this.onVisibility);
+    this.unSettings();
+    this.unSettings = () => {};
     this.ticker?.();
     this.ticker = null;
     this.unwatchMotion();
@@ -257,7 +264,11 @@ export class VersusView {
 
   private resize = (): void => {
     const { win, canvas, ctx } = this.env;
-    const dpr = Math.min(win.devicePixelRatio || 1, 2);
+    // Backing pixels = css pixels * device pixels * the player's detail
+    // knob. The camera stays in css pixels (what the pointer reports via
+    // getBoundingClientRect), so strokes land where they are drawn at any
+    // renderScale: only the transform into backing pixels changes.
+    const dpr = Math.min(win.devicePixelRatio || 1, 2) * settings().renderScale;
     const w = win.innerWidth;
     const h = win.innerHeight;
     canvas.width = Math.round(w * dpr);
@@ -267,6 +278,16 @@ export class VersusView {
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     this.cam.setViewport(w, h);
   };
+
+  /** Push the live display settings into the renderer and the canvas. */
+  private applyDisplaySettings(): void {
+    if (this.phase === "torn-down") return;
+    const s = settings();
+    this.renderer.effects = s.effects;
+    this.renderer.shadows = s.shadows;
+    this.resize();
+  }
+
 
   /** The quarter turn that puts your army at the bottom of the screen, the enemy up it. */
   private facingQuarter(): number {
@@ -437,23 +458,34 @@ export class VersusView {
 
     this.abilityBar.update(world, this.player, commander, TICK_RATE);
 
-    const alpha = world.deploying || world.outcome ? 1 : Math.min(this.accumulator / TICK_DT, 1);
-    const clock = now / 1000;
-    renderer.draw(world, cam, prev, alpha, commander.selected, clock, (c, view) => {
-      if (world.deploying) this.drawZone(c);
-      this.net.overlay?.(c, view, cam);
-    });
-    if (now - this.lastDust > 70 && !world.deploying) {
-      this.lastDust = now;
-      for (const g of world.groups) {
-        if (g.stance !== "move" && g.stance !== "attack" && g.stance !== "retreat") continue;
-        const p = presenceOf(world, g, this.player, prev);
-        if (!isMoving(p)) continue;
-        renderer.kickDust(p.x, p.y, clock, Math.max(18, Math.min(g.radius, p.spread * 2 + 8)), g.id);
-      }
+    // Frame cap, render only: frames sooner than 1000/maxFps after the last
+    // drawn one skip the canvas work below but still stepped the sim above,
+    // and the interpolation alpha keeps advancing from the real clock.
+    const cap = settings().maxFps;
+    let drawFrame = true;
+    if (cap > 0) {
+      if (now - this.lastDraw < 1000 / cap - 0.25) drawFrame = false;
+      else this.lastDraw = now;
     }
-    drawInk(ctx, renderer.ground(cam), pen.points, commander.ghost, commander.pendingRail, pen.rejected, now);
-    this.drawCompass(ctx);
+    if (drawFrame) {
+      const alpha = world.deploying || world.outcome ? 1 : Math.min(this.accumulator / TICK_DT, 1);
+      const clock = now / 1000;
+      renderer.draw(world, cam, prev, alpha, commander.selected, clock, (c, view) => {
+        if (world.deploying) this.drawZone(c);
+        this.net.overlay?.(c, view, cam);
+      });
+      if (now - this.lastDust > 70 && !world.deploying) {
+        this.lastDust = now;
+        for (const g of world.groups) {
+          if (g.stance !== "move" && g.stance !== "attack" && g.stance !== "retreat") continue;
+          const p = presenceOf(world, g, this.player, prev);
+          if (!isMoving(p)) continue;
+          renderer.kickDust(p.x, p.y, clock, Math.max(18, Math.min(g.radius, p.spread * 2 + 8)), g.id);
+        }
+      }
+      drawInk(ctx, renderer.ground(cam), pen.points, commander.ghost, commander.pendingRail, pen.rejected, now);
+      this.drawCompass(ctx);
+    }
 
     this.hudTimer += dtReal;
     if (this.hudTimer > 0.5) {

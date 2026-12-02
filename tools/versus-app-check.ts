@@ -12,6 +12,7 @@
  */
 
 import { startVersusApp, type VersusAppDeps, type VersusBattleLike } from "../src/versus/app.ts";
+import { practiceBotArmy } from "../src/versus/practice.ts";
 import type { PickerOptions } from "../src/versus/picker.ts";
 import type { LobbyMatch, LobbyOptions } from "../src/ui/versus-lobby.ts";
 import type { VersusBattleHooks } from "../src/app/versus-battle.ts";
@@ -19,7 +20,6 @@ import type { ArmyList } from "../src/content/army.ts";
 import { validateVersusSetup, type VersusSetup } from "../src/content/versus.ts";
 import type { Transport, Unsubscribe, WireMessage } from "../src/net/transport.ts";
 import { sendArmy } from "../src/net/session.ts";
-
 // -- a page that accepts anything ---------------------------------------------
 function fake<T = never>(): T {
   const store: Record<string, unknown> = { style: {}, children: [] };
@@ -40,7 +40,8 @@ function fake<T = never>(): T {
 }
 // The canvas check in the controller is `instanceof HTMLCanvasElement`; a fake is a function.
 (globalThis as unknown as { HTMLCanvasElement: unknown }).HTMLCanvasElement = Function;
-
+// The settings gear mounts on the global document; a fake accepts the mount.
+(globalThis as unknown as { document: unknown }).document = { createElement: () => fake(), addEventListener() {} };
 const makePage = () => {
   const els: Record<string, unknown> = {};
   const doc = {
@@ -126,9 +127,10 @@ type Player = {
   lobbies: { onMatch: (m: LobbyMatch) => void; opts: LobbyOptions; disposed: boolean }[];
   pickers: { opts: PickerOptions; status: string; title: string; disposed: boolean }[];
   battles: FakeBattle[];
+  dispose: () => void;
 };
 const player = (): Player => {
-  const p: Player = { lobbies: [], pickers: [], battles: [] };
+  const p: Player = { lobbies: [], pickers: [], battles: [], dispose: () => {} };
   const deps: VersusAppDeps = {
     lobby: (_root, onMatch, opts = {}) => {
       const rec = { onMatch, opts, disposed: false };
@@ -168,7 +170,7 @@ const player = (): Player => {
       return b;
     },
   };
-  startVersusApp(makePage(), deps);
+  p.dispose = startVersusApp(makePage(), deps);
   return p;
 };
 const lastPicker = (p: Player) => p.pickers[p.pickers.length - 1];
@@ -311,6 +313,40 @@ const armyB2: ArmyList = { doctrine: "magic", squads: ["mage", "line", "line"], 
   h.hooks.onRematch();
   add("rematch after the opponent left goes to the lobby", host.lobbies.length === 2 && /left/i.test(lastLobby(host).opts.notice ?? ""));
   void g;
+}
+
+// -- practice: the lobby offers it, the bot answers, leaving is clean ---------
+{
+  // The lobby offers practice only when the controller passes onPractice; a
+  // harness standing the lobby in headless passes nothing and hides the key.
+  const solo = player();
+  add("the lobby offers practice", typeof lastLobby(solo).opts.onPractice === "function");
+  const setup = validateVersusSetup({ mapId: "proving-ground", modeId: "rout", seed: 11, budget: 100 });
+  lastLobby(solo).opts.onPractice?.({ setup, difficulty: "sergeant" });
+  add("practice opens the picker on the purse", solo.pickers.length === 1 && lastPicker(solo).opts.budget === 100);
+  lastPicker(solo).opts.onReady(armyA);
+  await flush();
+  // The bot answers immediately, so the battle opens with our list as player
+  // 0 (the human is always the host) and the machine's deterministic list.
+  const b0 = lastBattle(solo);
+  const want = practiceBotArmy(setup);
+  add("the machine commander answers and the battle opens",
+    solo.battles.length === 1 && !!b0 && same(b0.armies, [armyA, want]), JSON.stringify(b0?.armies));
+  b0.over = true;
+  b0.hooks.onRematch();
+  await flush();
+  // The host's rematch sends a new setup over the same bot link; the bot
+  // handles it and the next picker opens at round 1.
+  add("practice rematch re-picks at round 1", solo.pickers.length === 2, solo.pickers.length + " pickers");
+  lastPicker(solo).opts.onReady(armyA2);
+  await flush();
+  const b1 = lastBattle(solo);
+  add("practice round 1 opens with fresh armies",
+    solo.battles.length === 2 && !!b1 && b1.setup.round === 1 && same(b1.armies, [armyA2, practiceBotArmy(b1.setup)]));
+  b1.over = true;
+  solo.dispose();
+  await flush();
+  add("practice dispose ends the battle", b1.disposed === true);
 }
 
 let failed = 0;

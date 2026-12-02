@@ -1,0 +1,165 @@
+/* Settings: the modal and the always-available gear.
+ *
+ * The look follows the versus menus: parchment slabs with a hard, offset
+ * dark side (a voxel's shaded face), chunky keys that press down a step.
+ * Sizes follow the game's one scaling policy: rem, no text under 1rem.
+ */
+
+/* The gear: fixed top-right, below the battle compass, clear of the HUD
+   (top-left), the ability bar (bottom) and the centred menus. */
+.st-gear {
+  position: fixed;
+  top: 88px;
+  right: 12px;
+  z-index: 35;
+  width: 2.75rem;
+  height: 2.75rem;
+  font-size: 1.5rem;
+  line-height: 1;
+  background: #efe3c4;
+  color: #2b2218;
+  border: 3px solid #2b2218;
+  box-shadow: 0 4px 0 #2b2218;
+  cursor: pointer;
+}
+
+.st-gear:hover {
+  background: #fffaea;
+}
+
+.st-gear:active {
+  transform: translateY(4px);
+  box-shadow: 0 0 0 #2b2218;
+}
+
+/* The modal: a dark veil over everything, the slab centred in it. */
+.st-overlay {
+  position: fixed;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  overflow: auto;
+  background: rgba(38, 32, 22, 0.62);
+  font-family: var(--mono);
+}
+
+.st-dialog {
+  background: #efe3c4;
+  color: #2b2218;
+  border: 3px solid #2b2218;
+  box-shadow:
+    inset 3px 3px 0 #fff7e0,
+    inset -3px -3px 0 #cdbb90,
+    6px 6px 0 rgba(0, 0, 0, 0.45);
+  padding: 1.2rem 1.4rem;
+  max-width: 34rem;
+  width: 100%;
+  box-sizing: border-box;
+  max-height: calc(100vh - 48px);
+  overflow: auto;
+}
+
+.st-title {
+  margin: 0 0 0.8rem;
+  font-size: 1.5rem;
+  letter-spacing: 1px;
+}
+
+.st-row {
+  display: grid;
+  gap: 0.35rem;
+  padding: 0.6rem 0;
+  border-top: 1px solid #cbbc9c;
+}
+
+.st-name {
+  font-weight: bold;
+  font-size: 1rem;
+}
+
+.st-hint {
+  color: #5a4a33;
+  font-size: 1rem;
+}
+
+.st-control {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.st-btn {
+  font: bold 1rem/1.2 var(--mono);
+  letter-spacing: 0.02em;
+  padding: 0.55rem 1.1rem;
+  background: #f8efd8;
+  color: #2b2218;
+  border: 3px solid #2b2218;
+  box-shadow: 0 4px 0 #2b2218;
+  cursor: pointer;
+  position: relative;
+  top: 0;
+}
+
+.st-btn:hover {
+  background: #fffaea;
+}
+
+.st-btn:active {
+  top: 4px;
+  box-shadow: 0 0 0 #2b2218;
+}
+
+.st-btn[aria-pressed="true"] {
+  background: #3e6eb8;
+  color: #fff;
+  box-shadow: 0 4px 0 #22406b;
+}
+
+.st-btn[aria-pressed="true"]:hover {
+  background: #4c7fcb;
+}
+
+.st-btn[aria-pressed="true"]:active {
+  box-shadow: 0 0 0 #22406b;
+}
+
+.st-control input[type="range"] {
+  accent-color: #3e6eb8;
+  min-height: 2rem;
+}
+
+.st-val {
+  min-width: 3.5rem;
+  font-weight: bold;
+}
+
+.st-foot {
+  display: flex;
+  justify-content: flex-end;
+  margin-top: 1rem;
+}
+
+.st-foot .st-primary {
+  background: #3e6eb8;
+  color: #fff;
+  box-shadow: 0 4px 0 #22406b;
+}
+
+.st-foot .st-primary:hover {
+  background: #4c7fcb;
+}
+
+.st-foot .st-primary:active {
+  box-shadow: 0 0 0 #22406b;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .st-btn,
+  .st-gear {
+    transition: none;
+  }
+}
